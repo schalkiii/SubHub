@@ -38,6 +38,7 @@
   TCP 判绿；配置引擎但路径不存在或 HTTP 全失败时，摘要可达数为 0、平均延迟为空。
 - sing-box 导出：移除 transport 中非法的 `server_name`；gRPC 无服务名时仍保留
   transport；Trojan 强制 TLS；AnyTLS 按 sing-box 1.12+ 原生 outbound 导出。
+- sing-box 启动：显式使用 `run -c` 子命令，避免只打印帮助导致整批未实测。
 - 日志安全：订阅解析为 0 节点时不再打印正文，只记录 scheme、host、端口、字节数和格式特征，避免路径 token 或密码进入日志。
 
 ### Tests
@@ -57,12 +58,14 @@
 
 ### Verification
 
-- `cargo test --locked -p subhub-core -p subhub-server`：181 个测试全部通过。
+- `cargo test --locked -p subhub-core -p subhub-server`：182 个测试全部通过。
 - `cargo fmt --all -- --check`：通过。
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告。
 - `cargo check --locked -p subhub-app`：通过。
 - `cargo build --release -p subhub-app`：通过；从 `target/release` 重启后，
   jmssub 6/6 节点真实 HTTP 实测可用，主延迟与 HTTP 实测一致。
+- sing-box 1.14.3 真实引擎跑测：jmssub 6/6 节点 HTTP 实测可用，平均 883ms，
+  引擎错误日志为 0。
 - 隔离 DB、端口 3006 的 `docs/test_subhub.py`：ALL CHECKS PASSED。
 - Python/JavaScript 语法检查通过；本轮涉及的全部 Markdown 文档通过
   markdownlint。

@@ -9,6 +9,7 @@ use subhub_core::to_clash_meta;
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,7 @@ use std::net::{TcpListener, TcpStream};
 
 use std::process::Child;
 
+use std::path::Path;
 use std::process::Command;
 
 use std::time::{Duration, Instant};
@@ -63,10 +65,10 @@ fn engine_kind(bin: &str) -> EngineKind {
     }
 }
 
-fn config_flag(kind: EngineKind) -> &'static str {
+fn engine_args(kind: EngineKind, config_path: &Path) -> Vec<&OsStr> {
     match kind {
-        EngineKind::Mihomo => "-f",
-        EngineKind::SingBox => "-c",
+        EngineKind::Mihomo => vec![OsStr::new("-f"), config_path.as_os_str()],
+        EngineKind::SingBox => vec![OsStr::new("run"), OsStr::new("-c"), config_path.as_os_str()],
     }
 }
 
@@ -229,9 +231,11 @@ where
     }
 
     let mut cmd = Command::new(bin);
-    // mihomo 使用 Clash YAML + `-f`；sing-box 使用原生 JSON + `-c`。
-    cmd.arg(config_flag(kind))
-        .arg(&cfg_path)
+    // mihomo 使用 `-f`；sing-box 必须显式带 `run` 子命令，否则只打印帮助。
+    for arg in engine_args(kind, &cfg_path) {
+        cmd.arg(arg);
+    }
+    cmd
         // mihomo 的启动/转发日志走 **stdout**（实测如此，不是 stderr），是诊断
         // 「HTTP 探测为何失败」的唯一线索：此前把 stdout/stderr 全部丢弃，节点探测
         // 失败（502 / 连接失败 / DNS 解析失败）时完全无日志可查，只能看到「未实测」。
@@ -1355,6 +1359,16 @@ mod tests {
         assert_eq!(value["outbounds"][0]["type"], "vless");
         assert_eq!(value["outbounds"][0]["tag"], "PROXY");
         assert_eq!(value["route"]["final"], "PROXY");
+    }
+
+    #[test]
+    fn singbox_engine_args_include_run_subcommand() {
+        let args = super::engine_args(
+            super::EngineKind::SingBox,
+            std::path::Path::new("config.json"),
+        );
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+        assert_eq!(args, ["run", "-c", "config.json"]);
     }
 
     #[test]

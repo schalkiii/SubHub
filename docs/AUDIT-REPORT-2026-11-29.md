@@ -256,7 +256,7 @@ CI，且脚本依赖外网和固定端口，也属于已存在的工程覆盖缺
   AnyTLS/Trojan 导出、认证字段、指纹连接字段、快照锁范围、引擎失败语义、
   测速轮次串行、HTTP 主延迟和健康计数重算；最终
   `cargo test --locked -p subhub-core -p subhub-server` 为
-  **181 个测试全部通过**（core 147 + server 34）。
+  **182 个测试全部通过**（core 147 + server 35）。
 - 2026-11-29：`cargo fmt --all -- --check`、Clippy `-D warnings`、
   `cargo check --locked -p subhub-app`、Python/JavaScript 语法检查全部通过。
 - 2026-11-29：隔离 DB、端口 3006 的 `docs/test_subhub.py` 端到端回归 **ALL
@@ -270,4 +270,6 @@ CI，且脚本依赖外网和固定端口，也属于已存在的工程覆盖缺
   REALITY 修复后的 release 桌面端已重启验证。
 - 2026-11-29：本轮测量逻辑已重建进 release 桌面端并从 `target/release`
   重启；真实 jmssub 6/6 节点再次实测可用，主延迟与 HTTP 实测一致。
+- 2026-11-29：sing-box 1.14.3 真实引擎跑测 jmssub 6/6 节点全部 HTTP 实测可用，
+  平均 883ms、错误日志 0；据此修复 `run -c` 启动参数并补回归测试。
 - 2026-11-29：S3 外部凭据轮换保持 `pending`；S4 CI 扩展为 `out-of-scope`。
