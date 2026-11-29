@@ -7,9 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Result of a speed test for a single node. The HTTP/bandwidth/unlock fields
-/// are filled in by the server layer when an external connection engine
-/// (mihomo / sing-box) is configured; the TCP latency is always measured here.
+/// 单节点测速结果。TCP 延迟始终在这里测量；HTTP 实测由服务层调用外部引擎
+/// （mihomo / sing-box）后填充。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SpeedTestResult {
     pub fingerprint: String,

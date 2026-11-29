@@ -251,9 +251,12 @@ CI，且脚本依赖外网和固定端口，也属于已存在的工程覆盖缺
 - 2026-11-29：完成结构盘点、七维度审计和基线验证。
 - 2026-11-29：确认 v2rayN 标准 URI/Base64 订阅与 Xray `outbounds`
   JSON 支持边界。
-- 2026-11-29：A1–A9 全部完成代码修复；新增 10 个回归测试，并扩展 1 个既有测试。最终
+- 2026-11-29：A1–A9 全部完成代码修复；新增 10 个回归测试，并扩展 1 个既有测试。
+- 2026-11-29：测量准确性专项复核追加修复 sing-box 原生配置与 transport、
+  AnyTLS/Trojan 导出、认证字段、指纹连接字段、快照锁范围、引擎失败语义、
+  测速轮次串行、HTTP 主延迟和健康计数重算；最终
   `cargo test --locked -p subhub-core -p subhub-server` 为
-  **169 个测试全部通过**（core 142 + server 27）。
+  **181 个测试全部通过**（core 147 + server 34）。
 - 2026-11-29：`cargo fmt --all -- --check`、Clippy `-D warnings`、
   `cargo check --locked -p subhub-app`、Python/JavaScript 语法检查全部通过。
 - 2026-11-29：隔离 DB、端口 3006 的 `docs/test_subhub.py` 端到端回归 **ALL
@@ -262,6 +265,9 @@ CI，且脚本依赖外网和固定端口，也属于已存在的工程覆盖缺
   协议索引；`markdownlint` 全部通过。
 - 2026-11-29：`cargo llvm-cov` 因 Windows GNU 工具链缺少 profiler
   runtime 无法运行，行覆盖率未量化；已用测试数与分支缺口记录覆盖情况。
-- 2026-11-29：S3 外部凭据轮换保持 `pending`；S4 CI 扩展为
-  `out-of-scope`；运行中的 `subhub-app.exe`
-  未停止或重启，release 桌面二进制更新待用户确认后执行。
+- 2026-11-29：jmssub 的 6 个节点在隔离 DB、当前代码下全部 HTTP 实测可用，
+  `latency_ms` 与 HTTP 实测逐项一致，SSE 平均延迟只统计 HTTP 成功节点；
+  REALITY 修复后的 release 桌面端已重启验证。
+- 2026-11-29：本轮测量逻辑已重建进 release 桌面端并从 `target/release`
+  重启；真实 jmssub 6/6 节点再次实测可用，主延迟与 HTTP 实测一致。
+- 2026-11-29：S3 外部凭据轮换保持 `pending`；S4 CI 扩展为 `out-of-scope`。

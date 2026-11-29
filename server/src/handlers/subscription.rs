@@ -2,12 +2,12 @@
 //! 订阅，以及删除单个节点。
 //!
 //! 所有 handler 通过 `AppState.store` 访问订阅集合，变更落库统一走 `persist_all`；
-//! 远端订阅的新增节点会经 `run_speedtest_core` 做一次自动测速。
+//! 远端订阅的新增节点会经 `run_and_persist_speedtest` 做一次自动测速。
 use crate::*;
 use crate::{
     client_with_proxy, engine_bin_of, fetch_subscription_text, now_ms, persist_all,
-    persist_results, run_speedtest_core, sub_name_from_url, sub_to_summary, usage_from_sources,
-    LockExt, UsageTuple,
+    run_and_persist_speedtest_locked, speedtest_lock, sub_name_from_url, sub_to_summary,
+    usage_from_sources, LockExt, UsageTuple,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -213,6 +213,7 @@ pub(crate) async fn add_subscriptions(
     // returns `fresh_nodes` — the nodes that have never been measured. Only
     // those are tested, so re-adding an existing URL doesn't re-test every
     // node it contains.
+    let _speedtest_guard = speedtest_lock().clone().lock_owned().await;
     let (total, subscriptions, added, fresh_nodes) = {
         let mut guard = state.store.lock_ok();
         let (_created, added, fresh) =
@@ -224,9 +225,7 @@ pub(crate) async fn add_subscriptions(
     // Auto health + speedtest on first add. TCP latency always runs; HTTP
     // latency (and any enabled engine probe) uses the engine if set.
     if !fresh_nodes.is_empty() {
-        let (tcp, http, bw) = run_speedtest_core(&state, &fresh_nodes, 4000, 30).await;
-
-        persist_results(&state, &fresh_nodes, &tcp, &http, &bw);
+        run_and_persist_speedtest_locked(&state, &fresh_nodes, 4000, 30).await;
     }
 
     persist_all(&state);
@@ -267,6 +266,7 @@ pub(crate) async fn import_raw(
         .filter(|p| seen.insert(p.fingerprint()))
         .collect();
 
+    let _speedtest_guard = speedtest_lock().clone().lock_owned().await;
     let name = req
         .name
         .clone()
@@ -298,9 +298,7 @@ pub(crate) async fn import_raw(
     // auto speedtest for the freshly pasted nodes (TCP always; engine if set)
 
     if !new_proxies.is_empty() {
-        let (tcp, http, bw) = run_speedtest_core(&state, &new_proxies, 4000, 30).await;
-
-        persist_results(&state, &new_proxies, &tcp, &http, &bw);
+        run_and_persist_speedtest_locked(&state, &new_proxies, 4000, 30).await;
     }
 
     persist_all(&state);
@@ -727,6 +725,7 @@ pub(crate) async fn do_refresh_one(state: &AppState, id: &str) -> Option<serde_j
     }
 
     // Phase 2: re-lock to persist (no guard held across .await above).
+    let _speedtest_guard = speedtest_lock().clone().lock_owned().await;
 
     // BestSub-style incremental merge: surviving nodes keep their previously
 
@@ -791,9 +790,7 @@ pub(crate) async fn do_refresh_one(state: &AppState, id: &str) -> Option<serde_j
     // on every refresh — BestSub incremental-update behaviour).
 
     if source_type == "remote" && !new_nodes.is_empty() {
-        let (tcp, http, bw) = run_speedtest_core(state, &new_nodes, 4000, 30).await;
-
-        persist_results(state, &new_nodes, &tcp, &http, &bw);
+        run_and_persist_speedtest_locked(state, &new_nodes, 4000, 30).await;
     }
 
     Some(result)

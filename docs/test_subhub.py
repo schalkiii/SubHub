@@ -10,6 +10,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 BASE = os.environ.get("SUBHUB_TEST_BASE", "http://127.0.0.1:3005")
+NODE_PORT = urllib.parse.urlsplit(BASE).port or 3005
 OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({})
 )  # bypass local proxy
@@ -22,7 +23,19 @@ OPENER = urllib.request.build_opener(
 # 因此测试里用于「必须被导出」的节点都指向 BASE 对应的本机端口（可达 → available=True）。
 
 
+def localize(value):
+    if isinstance(value, str):
+        return value.replace("127.0.0.1:3005", f"127.0.0.1:{NODE_PORT}")
+    if isinstance(value, list):
+        return [localize(item) for item in value]
+    if isinstance(value, dict):
+        return {key: localize(item) for key, item in value.items()}
+    return value
+
+
 def call(path, body=None, method=None):
+    path = localize(path)
+    body = localize(body)
     if method is None:
         method = "POST" if body is not None else "GET"
     data = json.dumps(body).encode() if body is not None else None

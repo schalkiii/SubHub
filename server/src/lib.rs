@@ -859,11 +859,9 @@ fn redact_url(url: &str) -> String {
     without_query.to_string()
 }
 
-/// Shared speed-test core: always measures TCP latency; adds engine-based HTTP
-/// latency + download bandwidth when `SUBHUB_ENGINE_BIN` is configured.
-/// Returns `(tcp_results, engine_http, engine_bw)` —all aligned to the input
-/// `proxies` order except `tcp_results` (which preserves completion order and
-/// is keyed by fingerprint, so callers must match by `fingerprint()`).
+/// 共享测速入口：始终测 TCP 延迟；配置引擎时追加真实 HTTP 往返实测。
+/// 返回 `(tcp_results, engine_http, engine_bw)`；除 `tcp_results` 按完成顺序
+/// 返回外，其余与输入 `proxies` 同序。TCP 结果通过 fingerprint 回写。
 /// Note: speed tests never go through any upstream proxy (`fetch_proxy` /
 /// `use_proxy`).  TCP ping connects directly to each node's server:port;
 /// engine-based tests use their own external binary config. This is
@@ -887,9 +885,9 @@ async fn run_speedtest_core(
     // TCP 阶段的两处针对性调优。实测 250 节点全量测速：TCP 阶段独占 ~190s，
     // 而 engine HTTP 探测整批只要 ~76s —— TCP 才是全量测速的时间大头。
     //
-    // 1) 更短的超时：TCP 握手要么很快完成、要么在 1~2s 内明确失败，给它完整
-    //    的 `timeout_ms`（默认 8s）纯属浪费。截断到 3s，握手成功与否不受影响。
-    let tcp_timeout = timeout_ms.min(3_000);
+    // 1) TCP 握手不需要引擎级长超时，但仍保留 5s 上限，避免高延迟节点被 3s
+    //    硬截断成假阴性。
+    let tcp_timeout = timeout_ms.min(5_000);
     // 2) 更高的并发：`concurrency` 是给**引擎探测**用的（每个节点要经代理
     //    发真实 HTTP 请求，压力重），但 TCP ping 只是一次裸握手，轻得多。
     //    沿用引擎的并发会让 250 节点排 31 波（实测 UI 传 8），光排队就吃掉
@@ -921,10 +919,32 @@ async fn run_speedtest_core(
     (tcp_results, engine_http, engine_bw)
 }
 
-/// Engine HTTP-latency + bandwidth passes (run concurrently, share the same
-/// clamped engine-worker budget). Returns `(http_latency, bandwidth)` aligned
-/// with `proxies` order. Skipped entirely (all `None`) when no engine binary is
-/// configured — in that case the caller falls back to the TCP throughput estimate.
+fn speedtest_lock() -> &'static Arc<tokio::sync::Mutex<()>> {
+    static LOCK: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
+}
+
+async fn run_and_persist_speedtest_locked(
+    state: &AppState,
+    proxies: &[Proxy],
+    timeout_ms: u64,
+    concurrency: usize,
+) -> usize {
+    let engine_configured = engine_bin_of(state).is_some();
+    let (tcp, http, bandwidth) = run_speedtest_core(state, proxies, timeout_ms, concurrency).await;
+    persist_results_with_mode(
+        state,
+        proxies,
+        &tcp,
+        &http,
+        &bandwidth,
+        PersistMode::Full,
+        engine_configured,
+    )
+}
+
+/// 执行一轮 HTTP 实测；带宽下载当前关闭。返回值与 `proxies` 同序，
+/// 未配置引擎时外层 Option 全部为 None。
 async fn run_engine_passes(
     state: &AppState,
 
@@ -987,9 +1007,6 @@ async fn run_engine_passes(
     }
 }
 
-/// Persist speed-test results back onto the matching proxies (by fingerprint)
-/// and stamp `last_tested_at`. Used by both the manual speedtest endpoint and
-/// the automatic post-add test so there is a single source of truth.
 /// 判断节点 server 是否为回环/本地/未指定地址字面量。
 ///
 /// 命中（如 127.0.0.53 这类 DNS stub、127.0.0.1、::1、0.0.0.0、localhost、
@@ -1006,9 +1023,14 @@ fn is_loopback_server(server: &str) -> bool {
     }
 }
 
-/// Persist speed-test results back onto the matching proxies (by fingerprint)
-/// and stamp `last_tested_at`. Used by both the manual speedtest endpoint and
-/// the automatic post-add test so there is a single source of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistMode {
+    Full,
+    TcpOnly,
+}
+
+/// 按 fingerprint 回写测速结果并更新 `last_tested_at`，供测试与默认完整测速使用。
+#[cfg(test)]
 fn persist_results(
     state: &AppState,
 
@@ -1019,6 +1041,32 @@ fn persist_results(
     http: &[Option<Option<u64>>],
 
     bw: &[Option<Option<f64>>],
+) -> usize {
+    let engine_configured = engine_bin_of(state).is_some();
+    persist_results_with_mode(
+        state,
+        proxies,
+        tcp,
+        http,
+        bw,
+        PersistMode::Full,
+        engine_configured,
+    )
+}
+
+fn persist_results_with_mode(
+    state: &AppState,
+
+    proxies: &[Proxy],
+
+    tcp: &[SpeedTestResult],
+
+    http: &[Option<Option<u64>>],
+
+    bw: &[Option<Option<f64>>],
+
+    mode: PersistMode,
+    engine_configured: bool,
 ) -> usize {
     let now = now_ms();
 
@@ -1068,7 +1116,7 @@ fn persist_results(
             .unwrap_or(false);
         let ran_engine = h_attempted || bw_attempted;
         let h = idx.and_then(|i| http.get(i)).and_then(|x| *x).flatten();
-        let lat = r.tcp_latency_ms.or(h);
+        let lat = h.or(r.tcp_latency_ms);
 
         // 「实测」信号由「真实代理连通」决定：引擎确认存活——HTTP 访问 Google 204 通过
         // （h.is_some()），或真实带宽下载成功（bw.flatten().is_some()）。不再仅靠带宽下载，
@@ -1103,9 +1151,6 @@ fn persist_results(
     let threshold = *state.remove_after_fails.lock_ok();
 
     let mut removed: usize = 0;
-
-    // 引擎是否配置：决定可用性判定以「HTTP 实测通过」为准，还是退化到 TCP 可达。
-    let engine_configured = engine_bin_of(state).is_some();
 
     let mut guard = state.store.lock_ok();
 
@@ -1149,12 +1194,24 @@ fn persist_results(
                 if engine_configured && !*ran_engine {
                     p.last_tested_at = Some(now);
                     p.tcp_latency_ms = *tcp_ms;
-                    if !*tcp_avail {
-                        p.available = Some(false);
-                        p.latency_ms = None;
-                        p.download_speed_bps = None;
-                        p.bandwidth_measured = false;
-                        p.consecutive_failures = p.consecutive_failures.saturating_add(1);
+                    match mode {
+                        PersistMode::Full => {
+                            // 完整测速没跑成引擎：旧绿结论已失效，清为未知。
+                            p.available = None;
+                            p.latency_ms = None;
+                            p.http_latency_ms = None;
+                            p.download_speed_bps = None;
+                            p.bandwidth_measured = false;
+                        }
+                        PersistMode::TcpOnly => {
+                            if !*tcp_avail {
+                                p.available = Some(false);
+                                p.latency_ms = None;
+                                p.download_speed_bps = None;
+                                p.bandwidth_measured = false;
+                                p.consecutive_failures = p.consecutive_failures.saturating_add(1);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1211,8 +1268,8 @@ fn persist_results(
                 !(p.available == Some(false) && u64::from(p.consecutive_failures) >= threshold)
             });
             removed += before - sub.proxies.len();
-            sub.health.recompute(&sub.proxies);
         }
+        sub.health.recompute(&sub.proxies);
 
         // 维护「最后有可用节点」时间戳：只要有任一节点当前可用，即刷新该时间。
         // 供「连续 N 天无可用节点则删除订阅」判断订阅已持续不可用多久。保留旧值
@@ -1272,6 +1329,7 @@ async fn run_health_check_core(
     if proxies.is_empty() {
         return 0;
     }
+    let engine_configured = engine_bin_of(state).is_some();
     // 调用方交来的是已经克隆好的一份快照，这里只克隆 `Arc`；旧写法在
     // `proxies.to_vec()` 上又深拷贝了一遍全部节点（几千个 Proxy、每个约
     // 15 个可选字符串），而这份拷贝除了送进 `spawn_blocking` 没有别的用途。
@@ -1284,7 +1342,15 @@ async fn run_health_check_core(
     // TCP-only: no engine HTTP latency / bandwidth to fold in.
     let none_u64: Vec<Option<Option<u64>>> = vec![None; proxies.len()];
     let none_f64: Vec<Option<Option<f64>>> = vec![None; proxies.len()];
-    persist_results(state, &proxies, &tcp_results, &none_u64, &none_f64)
+    persist_results_with_mode(
+        state,
+        &proxies,
+        &tcp_results,
+        &none_u64,
+        &none_f64,
+        PersistMode::TcpOnly,
+        engine_configured,
+    )
 }
 
 /// Build a subscription summary (recomputing derived health from proxies).
@@ -2014,6 +2080,8 @@ pub async fn run_server() {
                 if *st.node_health_check_sec.lock_ok() == 0 {
                     continue;
                 }
+                // 先锁测速轮次，再取节点快照，避免旧快照在新一轮之后落盘。
+                let _speedtest_guard = speedtest_lock().clone().lock_owned().await;
                 // Snapshot every node under a short lock, then release before the
                 // (potentially long) test so we never hold the store across .await.
                 // 已停用的订阅不参与定时重测：`health.enabled` 是用户意图
@@ -2351,6 +2419,164 @@ mod tests {
         assert_eq!(after.consecutive_failures, 0, "success resets counter");
     }
 
+    #[tokio::test]
+    async fn speedtest_runs_are_serialized() {
+        let state = test_state();
+        let first = super::speedtest_lock().clone().lock_owned().await;
+        let second = tokio::spawn(async move {
+            let _guard = super::speedtest_lock().clone().lock_owned().await;
+            super::run_and_persist_speedtest_locked(&state, &[], 1000, 1).await
+        });
+        assert!(!second.is_finished(), "second run must wait for the first");
+        drop(first);
+        assert_eq!(second.await.unwrap(), 0);
+    }
+
+    #[test]
+    fn engine_latency_becomes_primary_latency() {
+        use subhub_core::speedtest::SpeedTestResult;
+
+        let state = test_state();
+        *state.engine_bin.lock_ok() = Some("fixture-engine".into());
+        let mut proxy = Proxy::new("n".into(), ProxyType::Ss, "1.2.3.4".into(), 8388);
+        proxy.password = Some("pw".into());
+        proxy.method = Some("aes-256-gcm".into());
+        state.store.lock_ok()[0].proxies.push(proxy.clone());
+
+        let tcp = SpeedTestResult {
+            fingerprint: proxy.fingerprint(),
+            name: proxy.name.clone(),
+            tcp_latency_ms: Some(100),
+            http_latency_ms: None,
+            available: true,
+            download_speed_bps: None,
+            error: None,
+        };
+        super::persist_results(
+            &state,
+            std::slice::from_ref(&proxy),
+            std::slice::from_ref(&tcp),
+            &[Some(Some(500))],
+            &[None],
+        );
+        let stored = &state.store.lock_ok()[0].proxies[0];
+        assert_eq!(stored.available, Some(true));
+        assert_eq!(stored.tcp_latency_ms, Some(100));
+        assert_eq!(stored.http_latency_ms, Some(500));
+        assert_eq!(stored.latency_ms, Some(500));
+    }
+
+    #[test]
+    fn health_recomputes_when_auto_remove_disabled() {
+        use subhub_core::speedtest::SpeedTestResult;
+
+        let state = test_state();
+        let mut proxy = Proxy::new("n".into(), ProxyType::Ss, "1.2.3.4".into(), 8388);
+        proxy.password = Some("pw".into());
+        proxy.method = Some("aes-256-gcm".into());
+        proxy.available = Some(true);
+        state.store.lock_ok()[0].proxies.push(proxy.clone());
+        {
+            let mut guard = state.store.lock_ok();
+            let proxies = guard[0].proxies.clone();
+            guard[0].health.recompute(&proxies);
+        }
+        assert_eq!(state.store.lock_ok()[0].health.healthy_node_count, 1);
+
+        let down = SpeedTestResult {
+            fingerprint: proxy.fingerprint(),
+            name: proxy.name.clone(),
+            tcp_latency_ms: None,
+            http_latency_ms: None,
+            available: false,
+            download_speed_bps: None,
+            error: Some("down".into()),
+        };
+        super::persist_results(
+            &state,
+            std::slice::from_ref(&proxy),
+            std::slice::from_ref(&down),
+            &[None],
+            &[None],
+        );
+        let guard = state.store.lock_ok();
+        assert_eq!(guard[0].proxies.len(), 1);
+        assert_eq!(guard[0].health.node_count, 1);
+        assert_eq!(guard[0].health.healthy_node_count, 0);
+    }
+
+    #[test]
+    fn full_speedtest_engine_failure_clears_stale_green() {
+        use subhub_core::speedtest::SpeedTestResult;
+
+        let state = test_state();
+        *state.engine_bin.lock_ok() = Some("fixture-engine".into());
+        let mut proxy = Proxy::new("n".into(), ProxyType::Ss, "1.2.3.4".into(), 8388);
+        proxy.password = Some("pw".into());
+        proxy.method = Some("aes-256-gcm".into());
+        proxy.available = Some(true);
+        proxy.http_latency_ms = Some(90);
+        proxy.latency_ms = Some(90);
+        proxy.bandwidth_measured = true;
+        state.store.lock_ok()[0].proxies.push(proxy.clone());
+
+        let tcp = SpeedTestResult {
+            fingerprint: proxy.fingerprint(),
+            name: proxy.name.clone(),
+            tcp_latency_ms: Some(20),
+            http_latency_ms: None,
+            available: true,
+            download_speed_bps: None,
+            error: None,
+        };
+        super::persist_results(
+            &state,
+            std::slice::from_ref(&proxy),
+            std::slice::from_ref(&tcp),
+            &[None],
+            &[None],
+        );
+        let stored = &state.store.lock_ok()[0].proxies[0];
+        assert_eq!(stored.available, None);
+        assert_eq!(stored.http_latency_ms, None);
+        assert_eq!(stored.latency_ms, None);
+        assert!(!stored.bandwidth_measured);
+    }
+
+    #[test]
+    fn engine_setting_snapshot_controls_full_result() {
+        use subhub_core::speedtest::SpeedTestResult;
+
+        let state = test_state();
+        *state.engine_bin.lock_ok() = Some("fixture-engine".into());
+        let mut proxy = Proxy::new("n".into(), ProxyType::Ss, "1.2.3.4".into(), 8388);
+        proxy.password = Some("pw".into());
+        proxy.method = Some("aes-256-gcm".into());
+        state.store.lock_ok()[0].proxies.push(proxy.clone());
+
+        let tcp = SpeedTestResult {
+            fingerprint: proxy.fingerprint(),
+            name: proxy.name.clone(),
+            tcp_latency_ms: Some(20),
+            http_latency_ms: None,
+            available: true,
+            download_speed_bps: None,
+            error: None,
+        };
+        // 模拟测速期间用户停用引擎：本轮开始时已配置引擎，仍必须按 HTTP 失败判红。
+        *state.engine_bin.lock_ok() = None;
+        super::persist_results_with_mode(
+            &state,
+            std::slice::from_ref(&proxy),
+            std::slice::from_ref(&tcp),
+            &[Some(None)],
+            &[None],
+            super::PersistMode::Full,
+            true,
+        );
+        assert_eq!(state.store.lock_ok()[0].proxies[0].available, Some(false));
+    }
+
     #[test]
     fn tcp_only_health_check_preserves_engine_verdict() {
         // 已配置引擎时，定时健康检查只跑 TCP：TCP 成功不得把未测节点
@@ -2376,12 +2602,14 @@ mod tests {
             download_speed_bps: None,
             error: None,
         };
-        super::persist_results(
+        super::persist_results_with_mode(
             &state,
             &[p.clone()],
             std::slice::from_ref(&tcp_ok),
             &[None],
             &[None],
+            super::PersistMode::TcpOnly,
+            true,
         );
         {
             let guard = state.store.lock_ok();
@@ -2394,7 +2622,15 @@ mod tests {
 
         // 上一轮引擎判可用 → TCP 通时保持可用。
         state.store.lock_ok()[0].proxies[0].available = Some(true);
-        super::persist_results(&state, &[p.clone()], &[tcp_ok], &[None], &[None]);
+        super::persist_results_with_mode(
+            &state,
+            &[p.clone()],
+            &[tcp_ok],
+            &[None],
+            &[None],
+            super::PersistMode::TcpOnly,
+            true,
+        );
         assert_eq!(state.store.lock_ok()[0].proxies[0].available, Some(true));
 
         // TCP 都不通 → 安全降级为不可用，并累加一次失败。
@@ -2407,7 +2643,15 @@ mod tests {
             download_speed_bps: None,
             error: Some("conn refused".to_string()),
         };
-        super::persist_results(&state, &[p], &[tcp_fail], &[None], &[None]);
+        super::persist_results_with_mode(
+            &state,
+            &[p],
+            &[tcp_fail],
+            &[None],
+            &[None],
+            super::PersistMode::TcpOnly,
+            true,
+        );
         let guard = state.store.lock_ok();
         let after = &guard[0].proxies[0];
         assert_eq!(after.available, Some(false));

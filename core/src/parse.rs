@@ -503,6 +503,9 @@ fn from_clash_value(v: &serde_yaml::Value) -> Option<Proxy> {
     p.flow = as_str(v, "flow").map(str::to_string);
     p.password = as_str(v, "password").map(str::to_string);
     p.method = as_str(v, "method").map(str::to_string);
+    if matches!(type_, ProxyType::Socks5 | ProxyType::Http) {
+        p.extra = as_str(v, "username").map(|user| serde_json::json!({ "user": user }));
+    }
     p.plugin = as_str(v, "plugin").map(str::to_string);
     p.plugin_opts = v
         .get("plugin-opts")
@@ -2095,6 +2098,28 @@ mod tests {
         assert_eq!(
             secure.extra.as_ref().unwrap().get("user").unwrap().as_str(),
             Some("bob")
+        );
+    }
+
+    #[test]
+    fn clash_socks_username_is_parsed() {
+        let yaml = r#"proxies:
+  - name: S
+    type: socks5
+    server: 10.0.0.1
+    port: 1080
+    username: alice
+    password: pw
+"#;
+        let out = parse_subscription(yaml);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0]
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("user"))
+                .and_then(serde_json::Value::as_str),
+            Some("alice")
         );
     }
 

@@ -156,7 +156,12 @@ fn to_clash_value(p: &Proxy) -> Value {
             insert_opt(&mut m, "uuid", &p.uuid);
             insert_opt(&mut m, "flow", &p.flow);
             insert_opt(&mut m, "network", &p.network);
-            insert_opt(&mut m, "sni", &p.sni);
+            // mihomo 的 REALITY 从 servername 读取握手域名，sni 会被忽略。
+            if p.reality {
+                insert_opt(&mut m, "servername", &p.sni);
+            } else {
+                insert_opt(&mut m, "sni", &p.sni);
+            }
             // REALITY 必须带 client-fingerprint；链接未给 fp 时补 chrome，
             // 否则部分 mihomo 版本会拒绝该 outbound 或握手失败。
             let fp = if p.reality {
@@ -575,18 +580,15 @@ fn singbox_transport(p: &Proxy) -> Option<serde_json::Value> {
             if let Some(host) = &p.host {
                 t["headers"] = json!({ "Host": host });
             }
-            if let Some(sni) = &p.sni {
-                t["server_name"] = json!(sni);
+            Some(t)
+        }
+        "grpc" => {
+            let mut t = json!({ "type": "grpc" });
+            if let Some(service_name) = &p.service_name {
+                t["service_name"] = json!(service_name);
             }
             Some(t)
         }
-        "grpc" => p.service_name.as_ref().map(|svc| {
-            let mut t = json!({ "type": "grpc", "service_name": svc });
-            if let Some(sni) = &p.sni {
-                t["server_name"] = json!(sni);
-            }
-            t
-        }),
         "h2" | "http" => {
             // sing-box 把 HTTP/2 传输命名为 `http`，host 是数组。
             let mut t = json!({ "type": "http" });
@@ -595,9 +597,6 @@ fn singbox_transport(p: &Proxy) -> Option<serde_json::Value> {
             }
             if let Some(host) = &p.host {
                 t["host"] = json!([host]);
-            }
-            if let Some(sni) = &p.sni {
-                t["server_name"] = json!(sni);
             }
             Some(t)
         }
@@ -704,9 +703,7 @@ fn singbox_outbound(p: &Proxy) -> Option<serde_json::Value> {
             if let Some(t) = singbox_transport(p) {
                 o["transport"] = t;
             }
-            if let Some(tls) = singbox_tls(p) {
-                o["tls"] = tls;
-            }
+            o["tls"] = singbox_tls_forced(p);
             Some(o)
         }
         ProxyType::Ss => {
@@ -792,6 +789,14 @@ fn singbox_outbound(p: &Proxy) -> Option<serde_json::Value> {
             }
             Some(o)
         }
+        ProxyType::AnyTls => {
+            o["type"] = json!("anytls");
+            o["server"] = json!(p.server);
+            o["server_port"] = json!(p.port);
+            o["password"] = json!(p.password.clone().unwrap_or_default());
+            o["tls"] = singbox_tls_forced(p);
+            Some(o)
+        }
         ProxyType::Wireguard => {
             eprintln!(
                 "[export] sing-box 不支持 wireguard 节点「{}」，已跳过",
@@ -800,7 +805,6 @@ fn singbox_outbound(p: &Proxy) -> Option<serde_json::Value> {
             None
         }
         _ => {
-            // AnyTLS is unsupported by sing-box as well as v2ray-core.
             eprintln!(
                 "[export] sing-box 不支持的节点类型 {:?}「{}」，已跳过",
                 p.type_, p.name
@@ -1247,20 +1251,18 @@ mod tests {
     }
 
     #[test]
-    fn anytls_skipped_in_v2ray_and_singbox() {
-        // v2ray-core / sing-box have no anytls support — exporting must skip
-        // (return None), not emit a broken `direct` outbound.
+    fn anytls_skipped_in_v2ray_and_exported_to_singbox() {
         let mut p = mk(ProxyType::AnyTls, "aws.host.xyz", 56147);
         p.password = Some("pw".into());
 
         let v2 = super::to_v2ray_json(&[p.clone()]);
-        let sb = super::to_singbox_json(&[p]);
         assert_eq!(v2, "[]", "v2ray must skip anytls (empty array)");
-        assert!(!sb.contains("\"anytls\""), "sing-box must skip anytls");
-        assert!(
-            !sb.contains("\"aws.host.xyz\""),
-            "sing-box must skip anytls node"
-        );
+        let sb = super::to_singbox_json(&[p]);
+        let value: serde_json::Value = serde_json::from_str(&sb).unwrap();
+        let outbound = &value["outbounds"][0];
+        assert_eq!(outbound["type"], "anytls");
+        assert_eq!(outbound["password"], "pw");
+        assert_eq!(outbound["tls"]["enabled"], true);
     }
 
     #[test]
@@ -1301,6 +1303,29 @@ mod tests {
         for o in v["outbounds"].as_array().unwrap() {
             assert_eq!(o["tls"]["enabled"], true, "hysteria2/tuic 必须带 TLS: {o}");
         }
+    }
+
+    #[test]
+    fn singbox_transport_uses_only_supported_fields() {
+        let mut websocket = mk(ProxyType::Vless, "1.1.1.1", 443);
+        websocket.uuid = Some("u".into());
+        websocket.network = Some("ws".into());
+        websocket.path = Some("/ws".into());
+        websocket.host = Some("cdn.example".into());
+        websocket.sni = Some("tls.example".into());
+
+        let mut grpc = mk(ProxyType::Vless, "2.2.2.2", 443);
+        grpc.uuid = Some("u".into());
+        grpc.network = Some("grpc".into());
+        grpc.sni = Some("tls.example".into());
+
+        let out = super::to_singbox_json(&[websocket, grpc]);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let outbounds = value["outbounds"].as_array().unwrap();
+        assert_eq!(outbounds[0]["transport"]["type"], "ws");
+        assert!(outbounds[0]["transport"].get("server_name").is_none());
+        assert_eq!(outbounds[1]["transport"]["type"], "grpc");
+        assert!(outbounds[1]["transport"].get("server_name").is_none());
     }
 
     #[test]
@@ -1348,6 +1373,8 @@ mod tests {
         assert!(clash.contains("public-key: PK"));
         assert!(clash.contains("short-id: ab12"));
         assert!(clash.contains("client-fingerprint: chrome"));
+        assert!(clash.contains("servername: www.example.com"));
+        assert!(!clash.contains("sni: www.example.com"));
 
         let sb = super::to_singbox_json(std::slice::from_ref(&p));
         let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
@@ -1744,6 +1771,8 @@ mod tests {
         assert_eq!(o["transport"]["type"], "ws");
         assert_eq!(o["transport"]["path"], "/trojan");
         assert_eq!(o["transport"]["headers"]["Host"], "cdn.example.com");
+        assert!(o["transport"].get("server_name").is_none());
+        assert_eq!(o["tls"]["enabled"], true);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! binary is configured in the UI settings (fallback: `SUBHUB_ENGINE_BIN`).
 use crate::Proxy;
 
+use subhub_core::export::to_singbox_json;
 use subhub_core::to_clash_meta;
 
 use std::collections::BTreeMap;
@@ -46,6 +47,28 @@ const SHARED_BATCH_SIZE: usize = 100;
 /// 实测 250 节点（含 234 个死节点，各需等满一次超时）并发 32 耗时 273s，
 /// 提到 64 后死节点的超时等待被重叠，总耗时显著下降。
 const SHARED_BATCH_CONCURRENCY: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineKind {
+    Mihomo,
+    SingBox,
+}
+
+fn engine_kind(bin: &str) -> EngineKind {
+    let name = bin.to_ascii_lowercase();
+    if name.contains("sing-box") || name.contains("singbox") {
+        EngineKind::SingBox
+    } else {
+        EngineKind::Mihomo
+    }
+}
+
+fn config_flag(kind: EngineKind) -> &'static str {
+    match kind {
+        EngineKind::Mihomo => "-f",
+        EngineKind::SingBox => "-c",
+    }
+}
 
 /// RAII guard that guarantees the spawned engine process and its temp config
 /// directory are cleaned up no matter how `with_engine` exits — including the
@@ -181,7 +204,11 @@ where
     let ports = alloc_ports(1)?;
     let port = ports.0[0];
 
-    let cfg = build_engine_config(p, port);
+    let kind = engine_kind(bin);
+    let cfg = build_engine_config(p, port, kind);
+    if cfg.is_empty() {
+        return None;
+    }
 
     let seq = ENGINE_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
@@ -202,20 +229,8 @@ where
     }
 
     let mut cmd = Command::new(bin);
-    // mihomo / clash-family engines take `-f` for the config file; sing-box takes
-    // `-c`. The clash-verge-rev `verge-mihomo.exe` build in particular rejects
-    // `-c` outright (flag not defined) and exits immediately, which previously
-    // made every engine probe fail silently and fall back to TCP-only (fake)
-    // measurements — nodes then showed a green "ping + bandwidth" that was never
-    // a real proxy check (e.g. SubHub green while clash reports the node dead).
-    let config_flag = if bin.to_ascii_lowercase().contains("mihomo")
-        || bin.to_ascii_lowercase().contains("clash")
-    {
-        "-f"
-    } else {
-        "-c"
-    };
-    cmd.arg(config_flag)
+    // mihomo 使用 Clash YAML + `-f`；sing-box 使用原生 JSON + `-c`。
+    cmd.arg(config_flag(kind))
         .arg(&cfg_path)
         // mihomo 的启动/转发日志走 **stdout**（实测如此，不是 stderr），是诊断
         // 「HTTP 探测为何失败」的唯一线索：此前把 stdout/stderr 全部丢弃，节点探测
@@ -247,10 +262,8 @@ where
         return None;
     }
 
-    // 测速走 mihomo 的 HTTP 代理通道（mixed-port 同时提供 HTTP/SOCKS5）。
-    // 实测 `verge-mihomo` 的 SOCKS5 入站与 reqwest 的 socks5 客户端握手不兼容，
-    // 所有经 SOCKS5 的 HTTPS 请求都 `error sending request`；改用 HTTP 代理的
-    // CONNECT 隧道则正常转发，带宽/存活探测才能拿到真实结果。
+    // 统一走 HTTP 代理 CONNECT 通道；mihomo 与 sing-box 的 mixed 入站都提供
+    // HTTP/SOCKS5，但 reqwest 的 SOCKS5 握手在部分引擎上不稳定。
     let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).ok()?;
 
     let client = reqwest::Client::builder()
@@ -264,13 +277,8 @@ where
     Some(result)
 }
 
-/// 单个节点在一次 engine 进程内完成的探测结果集合。
-///
-/// 之所以把探测项聚合到一个结构体，是为了做到「一个节点 = 一个 engine 进程」：
-/// 重构前每个探测项各自拉起一个进程（HTTP 延迟 / 带宽 / 出口国家 / 解锁共 4 项，
-/// 仅测速的「延迟 + 带宽」两项就已经是 2N 个进程）。复用同一进程既省掉重复的
-/// 冷启动（单次最长 15s 等待），也让 `MAX_ENGINE_PROCESSES` 真正成为全局上限
-/// （原先两个 pass 并行会把并发翻倍到 8，与注释声明的硬上限 4 不符）。
+/// 单个节点完成的探测结果集合。mihomo 的 HTTP 存活探测走共享批次引擎；
+/// sing-box 与带宽、出口地区、解锁等自定义请求走单节点引擎。
 ///
 /// `http_latency` / `bandwidth` 沿用三层 Option 语义（调用方 `persist_results`
 /// 依赖它区分「引擎跑了但失败」与「引擎根本没跑」，否则可用/不可用会反复翻转）：
@@ -786,7 +794,7 @@ fn replace_node_name(body: &str, new_name: &str) -> String {
 pub async fn probe_all(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     // 测速主路径（只测 HTTP 延迟）走单实例：一个 engine 进程测完整批节点。
     // 带宽 / 出口地区 / 解锁需要经指定节点发自定义请求，仍用每节点一进程。
-    if is_http_only(task.plan) {
+    if is_http_only(task.plan) && engine_kind(task.bin) == EngineKind::Mihomo {
         return probe_all_shared(task).await;
     }
     // 先解构：tokio::spawn 要求 future 为 'static，不能在任务内借用 task 的引用字段。
@@ -1144,9 +1152,15 @@ fn escape_yaml_scalar(s: &str) -> String {
     out
 }
 
-/// Build a minimal single-node mihomo/sing-box-compatible config exposing a
-/// SOCKS5/`mixed-port` listener on `port`.
-fn build_engine_config(p: &Proxy, port: u16) -> String {
+/// 为单节点探测生成对应引擎的原生配置，暴露本机 HTTP/SOCKS5 混合入口。
+fn build_engine_config(p: &Proxy, port: u16, kind: EngineKind) -> String {
+    match kind {
+        EngineKind::Mihomo => build_mihomo_config(p, port),
+        EngineKind::SingBox => build_singbox_config(p, port),
+    }
+}
+
+fn build_mihomo_config(p: &Proxy, port: u16) -> String {
     let node = to_clash_meta(std::slice::from_ref(p));
 
     // `to_clash_meta` wraps in `proxies:\n  - ...`; reuse only the indented node.
@@ -1184,6 +1198,32 @@ fn build_engine_config(p: &Proxy, port: u16) -> String {
     let _ = writeln!(cfg, "rules:");
     let _ = writeln!(cfg, "  - MATCH,PROXY");
     cfg
+}
+
+fn build_singbox_config(p: &Proxy, port: u16) -> String {
+    let exported = to_singbox_json(std::slice::from_ref(p));
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&exported) else {
+        return String::new();
+    };
+    let Some(outbound) = value
+        .get_mut("outbounds")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|outbounds| outbounds.first_mut())
+    else {
+        return String::new();
+    };
+    outbound["tag"] = serde_json::json!("PROXY");
+    serde_json::json!({
+        "log": { "level": "warning" },
+        "inbounds": [{
+            "type": "mixed",
+            "listen": "127.0.0.1",
+            "listen_port": port
+        }],
+        "outbounds": [outbound],
+        "route": { "final": "PROXY" }
+    })
+    .to_string()
 }
 
 /// Kill any mihomo/sing-box processes whose command line references a
@@ -1286,7 +1326,7 @@ mod tests {
             443,
         );
         p.uuid = Some("u".into());
-        let cfg = super::build_engine_config(&p, 12345);
+        let cfg = super::build_engine_config(&p, 12345, super::EngineKind::Mihomo);
         assert!(cfg.contains("mode: rule"), "必须使用 rule 模式而非 global");
         assert!(
             !cfg.contains("mode: global"),
@@ -1296,5 +1336,36 @@ mod tests {
         assert!(cfg.contains("mixed-port: 12345"));
         assert!(cfg.contains("proxies:"));
         assert!(cfg.contains("example.com"));
+    }
+
+    #[test]
+    fn singbox_engine_config_uses_native_json_and_mixed_inbound() {
+        let mut proxy = subhub_core::model::Proxy::new(
+            "sb".into(),
+            subhub_core::model::ProxyType::Vless,
+            "singbox.example".into(),
+            443,
+        );
+        proxy.uuid = Some("u".into());
+        let config = super::build_engine_config(&proxy, 12345, super::EngineKind::SingBox);
+        let value: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(value["inbounds"][0]["type"], "mixed");
+        assert_eq!(value["inbounds"][0]["listen"], "127.0.0.1");
+        assert_eq!(value["inbounds"][0]["listen_port"], 12345);
+        assert_eq!(value["outbounds"][0]["type"], "vless");
+        assert_eq!(value["outbounds"][0]["tag"], "PROXY");
+        assert_eq!(value["route"]["final"], "PROXY");
+    }
+
+    #[test]
+    fn engine_kind_matches_binary_name() {
+        assert_eq!(
+            super::engine_kind("sing-box.exe"),
+            super::EngineKind::SingBox
+        );
+        assert_eq!(
+            super::engine_kind("verge-mihomo.exe"),
+            super::EngineKind::Mihomo
+        );
     }
 }

@@ -94,6 +94,8 @@
 - **`reality_public_key`**；mihomo：`reality-opts.public-key`；sing-box：`tls.reality.public_key`；v2ray/xray：`realitySettings.publicKey`
 - **`reality_short_id`**；mihomo：`reality-opts.short-id`；sing-box：`tls.reality.short_id`；v2ray/xray：`realitySettings.shortId`
 - **`fingerprint`**；mihomo：`client-fingerprint`；sing-box：`tls.utls.fingerprint`；v2ray/xray：`realitySettings.fingerprint`
+- **`sni`（REALITY 握手域名）**；mihomo：`servername`（不能用 `sni`）；
+  sing-box：`tls.server_name`；v2ray/xray：`realitySettings.serverName`
 
 ### 2.6 Surge `[Proxy]` 行
 

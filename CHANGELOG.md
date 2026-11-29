@@ -19,18 +19,32 @@
 - 订阅解析：Clash AnyTLS YAML 不再落成 `Other`；VLESS 省略 `security`
   时按明文处理；Trojan gRPC `serviceName` 不再丢失；sing-box
   HTTP 导出后可重新导入。
+- Clash/VLESS REALITY：握手域名改用 `servername`，修复 mihomo 实测全部 503
+  而 v2rayN 可用的问题。
 - 数据一致性：持久化锁覆盖“取快照 + 写入”，避免旧快照覆盖新快照；SQLite 任一写入失败即回滚整个事务；自动删除节点后同步重算健康计数。
 - 节点指纹：同时转义反斜杠与 `|`，修复 `a|b` 与 `a#b` 碰撞；Trojan
-  gRPC 服务名纳入指纹，ALPN 列表边界做转义，避免静默去重。
+  gRPC 服务名、ALPN 列表边界、uTLS 指纹、跳过证书校验和 SOCKS/HTTP 用户名
+  均纳入身份，避免结果串用。
 - 桌面端构建：绕过 tauri-build 2.6.3 在 Windows GNU 下的目录回溯 bug，
   `cargo check -p subhub-app` 恢复可用。
-- 测速：SSE 流 Drop 后标记取消，等待许可后重新检查，取消后不写回部分结果；shared 引擎批次纳入全局进程上限。
+- 测速：SSE 流 Drop 后标记取消，等待许可后重新检查，取消后不写回部分结果；
+  shared 引擎批次纳入全局进程上限；所有测速轮次串行，避免旧结果覆盖新结果。
+- 测速准确性：sing-box 改用原生 JSON 配置和逐节点探测，不再把 Clash YAML
+  传给 sing-box；HTTP 实测延迟优先于 TCP 延迟；自动删除关闭时也重算健康计数；
+  TCP 超时上限放宽到 5s，减少高延迟节点假阴性。
+- 测速竞态：手动、自动新增/刷新、定时健康检查均在取节点快照前获取测速锁，
+  并持锁至结果落库；完整测速的引擎故障会清为未知，不再保留旧绿。
+- 测速口径：引擎设置在本轮开始时快照，测速中停用引擎不会把 HTTP 失败回退成
+  TCP 判绿；配置引擎但路径不存在或 HTTP 全失败时，摘要可达数为 0、平均延迟为空。
+- sing-box 导出：移除 transport 中非法的 `server_name`；gRPC 无服务名时仍保留
+  transport；Trojan 强制 TLS；AnyTLS 按 sing-box 1.12+ 原生 outbound 导出。
 - 日志安全：订阅解析为 0 节点时不再打印正文，只记录 scheme、host、端口、字节数和格式特征，避免路径 token 或密码进入日志。
 
 ### Tests
 
-- 新增 AnyTLS YAML、VLESS 缺省安全层、Trojan gRPC、sing-box
-  HTTP 往返、SQLite 回滚、指纹碰撞、日志脱敏、SSE Drop 取消回归用例。
+- 新增 AnyTLS YAML、VLESS 缺省安全层、Trojan gRPC、sing-box HTTP 往返、
+  SQLite 回滚、指纹碰撞、日志脱敏、SSE Drop 取消、sing-box 引擎配置、
+  测速串行、HTTP 主延迟和健康计数回归用例。
 - 自动删除测试补充健康计数断言；本地监听测试改为无限 accept 且不 join，避免探测失败时永久挂起。
 - 端到端脚本支持 `SUBHUB_TEST_BASE`，不再固定占用 3005 端口。
 
@@ -43,11 +57,12 @@
 
 ### Verification
 
-- `cargo test --locked -p subhub-core -p subhub-server`：169 个测试全部通过。
+- `cargo test --locked -p subhub-core -p subhub-server`：181 个测试全部通过。
 - `cargo fmt --all -- --check`：通过。
-- `cargo clippy --locked --all-targets -p subhub-core -p subhub-server -- -D
-  warnings`：零警告。
+- `cargo clippy --workspace --all-targets -- -D warnings`：零警告。
 - `cargo check --locked -p subhub-app`：通过。
+- `cargo build --release -p subhub-app`：通过；从 `target/release` 重启后，
+  jmssub 6/6 节点真实 HTTP 实测可用，主延迟与 HTTP 实测一致。
 - 隔离 DB、端口 3006 的 `docs/test_subhub.py`：ALL CHECKS PASSED。
 - Python/JavaScript 语法检查通过；本轮涉及的全部 Markdown 文档通过
   markdownlint。

@@ -180,9 +180,9 @@ P22–P28（解析保真、引擎健壮性、数据一致性、隐私脱敏、�
 > **3005**（本机 AdGuardHome 已占用 3000）。可用环境变量覆盖：
 > `SUBHUB_PORT=8080 cargo run -p subhub-server`
 > 🔧 **测速引擎（可选）**：设置 `SUBHUB_ENGINE_BIN` 指向 mihomo /
-> sing-box 二进制后，测速会对每个节点临时拉起引擎、走 SOCKS5 测量**协议级 HTTP 延迟**（未设置时仅做 TCP
-> 连通性延迟）。SubHub 会按二进制名自动选择启动参数：mihomo
-> / clash 系用 `-f`、sing-box 用 `-c`。例如：
+> sing-box 二进制后，测速会经本机 HTTP 代理入口测量**协议级 HTTP 延迟**（未设置时仅做 TCP
+> 连通性延迟）。mihomo 使用批量共享进程；sing-box 使用原生 JSON 配置逐节点探测。
+> 例如：
 > `SUBHUB_ENGINE_BIN=/path/to/mihomo cargo run -p subhub-server`
 > 💾 **持久化（默认开启）**：订阅与测速结果默认存入 `data/subhub.db`
 > （SQLite，`rusqlite` bundled 编译，**零外部依赖**），重启不丢。可用
@@ -385,7 +385,8 @@ Releases：<https://github.com/schalkiii/SubHub/releases>。`v0.2.0`
   `h.is_some()`）——TCP 能连但协议层不通的节点会被正确判为不可用，不再出现「SubHub 绿、clash-verge 红」的假绿（例如
   `35.187.156.27:443` 这类 Google
   443 端口，TCP 必可连但代理隧道不通的节点）；引擎未配置或未实际运行时才保留 TCP 结论；配置引擎后按逐节点引擎结论判定，不因整批 0
-  个成功而回退成 TCP 假绿
+  个成功而回退成 TCP 假绿。`latency_ms` 在 HTTP 实测后优先取 HTTP 延迟，否则取
+  TCP 延迟；仪表盘平均/最佳延迟和节点评分统一使用该值。
 - **POST**；路径：`/api/proxy-test`；说明：**代理可达性测试**（body:
   `{"proxy":"http://127.0.0.1:7890","url":"https://..."}`）：经该代理发 HTTP
   GET（默认 gstatic `generate_204`），15s 超时，返回
@@ -602,8 +603,8 @@ JSON 与任意扁平 JSON 节点数组不是 v2rayN 标准分享链接订阅，�
   / peer 公钥 / allowed-ips，键材料无处存放**：缺必填键的 `type: wireguard`
   条目会让 mihomo
   **整份配置拒载**，因此解析出来可看、导出前一律过滤（历史上一个 WG 节点就能让几千个正常节点一起失效）
-- **AnyTLS**；解析：✅；clash-meta：✅；v2ray：—；sing-box：—；surge：✅；说明：clash-meta 与
-  Surge（`anytls` +
+- **AnyTLS**；解析：✅；clash-meta：✅；v2ray：—；sing-box：✅；surge：✅；
+  说明：clash-meta、sing-box 1.12+ 与 Surge（`anytls` +
   `password`/`sni`/`tls-fingerprint`）可导出
 - **SSR**；解析：跳过；clash-meta：—；v2ray：—；sing-box：—；surge：—；说明：mihomo
   / Clash.Meta 不支持，导入时直接丢弃并打日志
@@ -616,7 +617,7 @@ JSON 与任意扁平 JSON 节点数组不是 v2rayN 标准分享链接订阅，�
 - Hysteria2 的 `ports` / `hop-interval`（端口跳跃）与 Gecko 包大小、TUIC 的
   `heartbeat` / `fast-open` / `disable-sni` / `max-open-streams`
   等少数调优参数尚未解析。
-- sing-box 导出跳过 WireGuard / AnyTLS；v2ray 导出跳过 Hysteria2 / TUIC / SOCKS5
+- sing-box 导出跳过 WireGuard；v2ray 导出跳过 Hysteria2 / TUIC / SOCKS5
   / HTTP / WireGuard / AnyTLS（会打印跳过数量）。
 - WireGuard 目前**只解析不导出**（见上表）：需要 WG 请用上游原始配置，SubHub 不会把它塞进 clash
   / sing-box 订阅。

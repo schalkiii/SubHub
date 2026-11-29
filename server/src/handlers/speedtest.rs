@@ -1,9 +1,9 @@
-//! 测速相关 handler：`POST /api/speedtest`（SSE 流式推送进度）、上游代理连通性
+//! 测速相关 handler：`GET /api/speedtest`（SSE 流式推送进度）、上游代理连通性
 //! 自检，以及把聚合结果同步到 GitHub Gist。
 use crate::*;
 use crate::{
     apply_mode, client_with_proxy, engine_bin_of, flatten_dedup, is_loopback_server, persist_all,
-    persist_results, redact_url, run_engine_passes, LockExt,
+    redact_url, run_engine_passes, LockExt,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -205,6 +205,7 @@ pub(crate) async fn speedtest(
     let timeout_ms = req.timeout_ms.unwrap_or(4000);
 
     let concurrency = req.concurrency.unwrap_or(20);
+    let speedtest_guard = speedtest_lock().clone().lock_owned().await;
 
     // snapshot proxies (release lock before the (blocking) test)
     let proxies: Vec<Proxy> = {
@@ -241,7 +242,7 @@ pub(crate) async fn speedtest(
             .collect()
     };
 
-    run_speedtest_sse(state, proxies, timeout_ms, concurrency).await
+    run_speedtest_sse(state, proxies, timeout_ms, concurrency, speedtest_guard).await
 }
 
 /// Progress units for one SSE run: one per node for TCP, plus one per node for
@@ -262,20 +263,20 @@ pub(crate) async fn run_speedtest_sse(
     proxies: Vec<Proxy>,
     timeout_ms: u64,
     concurrency: usize,
+    speedtest_guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Sse<impl stream::Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SpeedEvent>();
     let cancelled = Arc::new(AtomicBool::new(false));
     let stream_cancelled = cancelled.clone();
 
     tokio::spawn(async move {
+        let _speedtest_guard = speedtest_guard;
         // Total progress units span the stages that actually run: TCP latency
         // and, when an engine is configured, engine HTTP latency. Bandwidth
         // probing is deliberately disabled (see run_engine_passes), so counting
         // a third unit per node would leave the bar stuck at 2/3 forever.
         let node_count = proxies.len() as u64;
-        let has_engine = engine_bin_of(&state)
-            .map(|b| std::path::Path::new(&b).exists())
-            .unwrap_or(false);
+        let has_engine = engine_bin_of(&state).is_some();
         let unit_total = sse_unit_total(node_count as usize, has_engine);
 
         // TCP phase with a live-progress callback (runs in worker threads).
@@ -381,20 +382,43 @@ pub(crate) async fn run_speedtest_sse(
             return;
         }
 
-        let removed = persist_results(&state, &proxies, &tcp_results, &http, &bw);
+        let removed = persist_results_with_mode(
+            &state,
+            &proxies,
+            &tcp_results,
+            &http,
+            &bw,
+            crate::PersistMode::Full,
+            has_engine,
+        );
         persist_all(&state);
 
         // Aggregate a summary for the final `done` event.
         let tested = tcp_results.len();
-        let reachable = tcp_results.iter().filter(|r| r.available).count();
-        let with_http = http
+        let http_latency: std::collections::HashMap<String, u64> = proxies
             .iter()
-            .filter(|x| x.as_ref().is_some_and(|i| i.is_some()))
-            .count();
-        let latencies: Vec<u64> = tcp_results
-            .iter()
-            .filter_map(|r| r.tcp_latency_ms)
+            .zip(http.iter())
+            .filter_map(|(proxy, latency)| {
+                latency
+                    .as_ref()
+                    .and_then(|latency| *latency)
+                    .map(|latency| (proxy.fingerprint(), latency))
+            })
             .collect();
+        let reachable = if has_engine {
+            http_latency.len()
+        } else {
+            tcp_results.iter().filter(|result| result.available).count()
+        };
+        let with_http = http_latency.len();
+        let latencies: Vec<u64> = if has_engine {
+            http_latency.values().copied().collect()
+        } else {
+            tcp_results
+                .iter()
+                .filter_map(|result| result.tcp_latency_ms)
+                .collect()
+        };
         let avg_latency_ms = if latencies.is_empty() {
             None
         } else {
@@ -437,6 +461,7 @@ pub(crate) async fn speedtest_subscription(
 ) -> Result<Sse<impl stream::Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let timeout_ms = req.timeout_ms.unwrap_or(4000);
     let concurrency = req.concurrency.unwrap_or(20);
+    let speedtest_guard = speedtest_lock().clone().lock_owned().await;
     let proxies: Vec<Proxy> = {
         let guard = state.store.lock_ok();
         guard
@@ -448,7 +473,7 @@ pub(crate) async fn speedtest_subscription(
     if proxies.is_empty() {
         return Err((StatusCode::NOT_FOUND, "订阅不存在或没有节点".into()));
     }
-    Ok(run_speedtest_sse(state, proxies, timeout_ms, concurrency).await)
+    Ok(run_speedtest_sse(state, proxies, timeout_ms, concurrency, speedtest_guard).await)
 }
 
 /// Validate an upstream pull-proxy by fetching a probe URL through it. Used by

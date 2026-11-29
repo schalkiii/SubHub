@@ -896,25 +896,18 @@ impl Proxy {
         "OTHER".to_string()
     }
 
-    /// Stable identity used for de-duplication and for mapping speed-test
-    /// results back onto nodes.
+    /// 用于去重和把测速结果映射回节点的稳定身份。
     ///
-    /// The credential portion includes every type-specific parameter that makes
-    /// two nodes genuinely distinct even when they share name+server+port
-    /// (common for multi-node providers reusing one hostname):
-    ///   - VMess/Vless/TUIC: uuid + network + sni + tls + path + alter_id +
-    ///     cipher + flow  (ws vs grpc, different SNI/TLS/path are distinct)
-    ///   - SS: 归一后的加密方法（`method` 或 `cipher`，见 [`Proxy::ss_method_value`]）
-    ///     + password
-    ///   - Trojan/Hysteria2/Socks5/Http: password|sni|host|network|path
-    ///   - Wireguard/Other: uuid|password|sni|host|network|path
+    /// 凭据部分包含所有会影响连接的字段，避免同名、同服务器、同端口的不同节点
+    /// 被合并：
+    /// - VMess/VLESS/TUIC：uuid、network、sni、tls、path、alterId、cipher、flow。
+    /// - SS：归一后的加密方法（`method` 或 `cipher`，见 [`Proxy::ss_method_value`]）
+    ///   和 password。
+    /// - Trojan/Hysteria2/SOCKS5/HTTP：password、sni、host、network、path。
+    /// - WireGuard/Other：uuid、password、sni、host、network、path。
     ///
-    /// A `|` inside any field — including `name` and `server`, which real
-    /// subscriptions do contain (e.g. `🇺🇸美国-电信|5倍`) — is escaped together
-    /// with backslashes so the separator cannot be mistaken for a field
-    /// boundary and distinct values cannot collapse into the same fingerprint.
-    /// `name` is part of the fingerprint, so renaming a node intentionally
-    /// changes its identity and its previous test results are not carried over.
+    /// 字段里的 `|` 和反斜杠都会转义，避免分隔符被误认为字段边界。`name` 也是
+    /// 指纹的一部分，因此改名会生成新身份，不继承旧测速结果。
     pub fn fingerprint(&self) -> String {
         let esc = |v: &str| v.replace('\\', "\\\\").replace('|', "\\|");
         let s = |o: &Option<String>| esc(&o.clone().unwrap_or_default());
@@ -945,11 +938,7 @@ impl Proxy {
                     .replace('|', "\\|"),
                 s(&self.password)
             ),
-            ProxyType::Trojan
-            | ProxyType::Hysteria2
-            | ProxyType::Socks5
-            | ProxyType::Http
-            | ProxyType::AnyTls => {
+            ProxyType::Trojan | ProxyType::Hysteria2 | ProxyType::AnyTls => {
                 format!(
                     "{}|{}|{}|{}|{}",
                     s(&self.password),
@@ -959,6 +948,15 @@ impl Proxy {
                     s(&self.path)
                 )
             }
+            ProxyType::Socks5 | ProxyType::Http => format!(
+                "{}|{}|{}|{}|{}|{}",
+                s(&self.password),
+                s(&self.sni),
+                s(&self.host),
+                s(&self.network),
+                s(&self.path),
+                b(&self.tls)
+            ),
             _ => format!(
                 "{}|{}|{}|{}|{}|{}",
                 s(&self.uuid),
@@ -1008,6 +1006,33 @@ impl Proxy {
         if self.type_ == ProxyType::Trojan {
             if let Some(svc) = self.service_name.as_deref().filter(|s| !s.is_empty()) {
                 extra.push(format!("svc={}", esc(svc)));
+            }
+        }
+        if matches!(
+            self.type_,
+            ProxyType::Vmess
+                | ProxyType::Vless
+                | ProxyType::Trojan
+                | ProxyType::AnyTls
+                | ProxyType::Socks5
+                | ProxyType::Http
+        ) {
+            if let Some(fp) = self.fingerprint.as_deref().filter(|s| !s.is_empty()) {
+                extra.push(format!("ufp={}", esc(fp)));
+            }
+        }
+        if self.skip_cert_verify == Some(true) {
+            extra.push("insecure=1".to_string());
+        }
+        if matches!(self.type_, ProxyType::Socks5 | ProxyType::Http) {
+            if let Some(user) = self
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("user"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|user| !user.is_empty())
+            {
+                extra.push(format!("user={}", esc(user)));
             }
         }
         if self.type_ == ProxyType::Ss {
@@ -1606,37 +1631,49 @@ mod tests {
     fn fingerprint_escapes_separator_in_name_and_server() {
         // 真实订阅名字常含 `|`（如「🇺🇸美国-电信|5倍」）。若 name / server 不转义，
         // `|` 会伪装成字段分隔符，让两个不同节点拼出同一串指纹而被 merge 静默去重。
-        let a = Proxy::new("X|1|443|y".into(), ProxyType::Ss, "h".into(), 1);
-        let b = Proxy::new("X".into(), ProxyType::Ss, "h|1|443|y".into(), 1);
+        let pipe_name = Proxy::new("X|1|443|y".into(), ProxyType::Ss, "h".into(), 1);
+        let pipe_server = Proxy::new("X".into(), ProxyType::Ss, "h|1|443|y".into(), 1);
         assert_ne!(
-            a.fingerprint(),
-            b.fingerprint(),
+            pipe_name.fingerprint(),
+            pipe_server.fingerprint(),
             "名字/地址里的 | 不得冒充字段边界"
         );
     }
 
     #[test]
     fn fingerprint_escapes_pipe_hash_and_backslash() {
-        let mut a = Proxy::new("a|b".into(), ProxyType::Ss, "h".into(), 8388);
-        a.password = Some("x|y".into());
+        let mut pipe_node = Proxy::new("a|b".into(), ProxyType::Ss, "h".into(), 8388);
+        pipe_node.password = Some("x|y".into());
 
-        let mut b = a.clone();
-        b.name = "a#b".into();
-        assert_ne!(a.fingerprint(), b.fingerprint(), "名称中的 | 与 # 不得碰撞");
-
-        let mut c = a.clone();
-        c.password = Some("x#y".into());
-        assert_ne!(a.fingerprint(), c.fingerprint(), "密码中的 | 与 # 不得碰撞");
-
-        let mut d = a.clone();
-        d.name = r"a\b".into();
-        assert_ne!(a.fingerprint(), d.fingerprint(), "反斜杠必须参与转义");
-
-        let mut e = a.clone();
-        e.password = Some(r"x\y".into());
+        let mut hash_name_node = pipe_node.clone();
+        hash_name_node.name = "a#b".into();
         assert_ne!(
-            a.fingerprint(),
-            e.fingerprint(),
+            pipe_node.fingerprint(),
+            hash_name_node.fingerprint(),
+            "名称中的 | 与 # 不得碰撞"
+        );
+
+        let mut hash_password_node = pipe_node.clone();
+        hash_password_node.password = Some("x#y".into());
+        assert_ne!(
+            pipe_node.fingerprint(),
+            hash_password_node.fingerprint(),
+            "密码中的 | 与 # 不得碰撞"
+        );
+
+        let mut backslash_name_node = pipe_node.clone();
+        backslash_name_node.name = r"a\b".into();
+        assert_ne!(
+            pipe_node.fingerprint(),
+            backslash_name_node.fingerprint(),
+            "反斜杠必须参与转义"
+        );
+
+        let mut backslash_password_node = pipe_node.clone();
+        backslash_password_node.password = Some(r"x\y".into());
+        assert_ne!(
+            pipe_node.fingerprint(),
+            backslash_password_node.fingerprint(),
             "密码中的反斜杠必须参与转义"
         );
     }
@@ -1662,6 +1699,47 @@ mod tests {
         let mut b = a.clone();
         b.alpn = Some(vec!["a".into(), "b".into()]);
         assert_ne!(a.fingerprint(), b.fingerprint());
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_tls_client_fields() {
+        let mut base = Proxy::new("V".into(), ProxyType::Vless, "h".into(), 443);
+        base.uuid = Some("u".into());
+        base.tls = Some(true);
+        base.sni = Some("tls.example".into());
+
+        let mut fingerprint = base.clone();
+        fingerprint.fingerprint = Some("firefox".into());
+        assert_ne!(base.fingerprint(), fingerprint.fingerprint());
+
+        let mut insecure = base.clone();
+        insecure.skip_cert_verify = Some(true);
+        assert_ne!(base.fingerprint(), insecure.fingerprint());
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_http_tls_and_utls() {
+        let mut base = Proxy::new("H".into(), ProxyType::Http, "h".into(), 8080);
+        base.password = Some("pw".into());
+
+        let mut tls = base.clone();
+        tls.tls = Some(true);
+        assert_ne!(base.fingerprint(), tls.fingerprint());
+
+        let mut utls = tls.clone();
+        utls.fingerprint = Some("chrome".into());
+        assert_ne!(tls.fingerprint(), utls.fingerprint());
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_proxy_username() {
+        let mut base = Proxy::new("S".into(), ProxyType::Socks5, "h".into(), 1080);
+        base.password = Some("pw".into());
+        base.extra = Some(serde_json::json!({ "user": "alice" }));
+
+        let mut other = base.clone();
+        other.extra = Some(serde_json::json!({ "user": "bob" }));
+        assert_ne!(base.fingerprint(), other.fingerprint());
     }
 
     #[test]
