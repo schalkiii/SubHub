@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use std::net::{TcpListener, TcpStream};
@@ -330,6 +331,14 @@ pub struct ProbeTask<'a> {
     pub on_http: Option<Arc<dyn Fn(EngineProgress) + Send + Sync>>,
     /// 带宽探测完成回调（SSE 进度用）
     pub on_bw: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    /// 调用方断开后置位；引擎在批次与节点边界检查，避免继续白跑。
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+fn is_cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
+    cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 /// 对每个节点**只拉起一次** engine 进程，在同一进程内串行完成 `plan` 要求的探测项，
@@ -365,6 +374,7 @@ pub async fn probe_all_shared(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         bandwidth_timeout_ms,
         concurrency,
         plan,
+        cancel,
         ..
     } = task;
 
@@ -382,9 +392,19 @@ pub async fn probe_all_shared(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     // engine 进程（不打爆系统），进程创建次数从 N 降到 ceil(N/BATCH)。
     let mut start = 0usize;
     while start < proxies.len() {
+        if is_cancelled(&cancel) {
+            break;
+        }
         let end = (start + SHARED_BATCH_SIZE).min(proxies.len());
         let batch = &proxies[start..end];
 
+        // shared 批次同样受全局 OS 进程上限约束，不能绕过 per-node 路径的信号量。
+        let Ok(_global) = engine_process_sem().clone().acquire_owned().await else {
+            break;
+        };
+        if is_cancelled(&cancel) {
+            break;
+        }
         // 回调直接透传：EngineProgress 自带 fingerprint，外层无需改写索引。
         let batch_out = probe_shared_batch(ProbeTask {
             proxies: batch,
@@ -395,8 +415,10 @@ pub async fn probe_all_shared(task: ProbeTask<'_>) -> Vec<EngineProbe> {
             plan,
             on_http: task.on_http.clone(),
             on_bw: None,
+            cancel: cancel.clone(),
         })
         .await;
+        drop(_global);
 
         for (j, r) in batch_out.into_iter().enumerate() {
             out[start + j] = r;
@@ -418,6 +440,7 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         plan: _,
         on_http,
         on_bw: _,
+        cancel,
     } = task;
 
     let mut out: Vec<EngineProbe> = (0..proxies.len()).map(|_| EngineProbe::default()).collect();
@@ -490,6 +513,9 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         child,
         dir: dir.clone(),
     };
+    if is_cancelled(&cancel) {
+        return out;
+    }
 
     // 引擎起不来 / 端口没开是**基础设施故障**，与「这个节点不通」是两件事。
     // 这里返回的整批 `None` 会被 `persist_results` 当作「本轮没跑引擎」处理
@@ -543,12 +569,18 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     let sem = Arc::new(tokio::sync::Semaphore::new(SHARED_BATCH_CONCURRENCY));
     let mut tasks = Vec::new();
     for (i, name_opt) in names.iter().enumerate() {
+        if is_cancelled(&cancel) {
+            break;
+        }
         let Some(name) = name_opt.clone() else {
             continue;
         };
         let Ok(permit) = sem.clone().acquire_owned().await else {
             break;
         };
+        if is_cancelled(&cancel) {
+            break;
+        }
         let client = client.clone();
         let target = subhub_core::resources::ALIVE_TARGET.to_string();
         let fp = proxies[i].fingerprint();
@@ -563,7 +595,14 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
 
     let t_probe = Instant::now();
     let mut ok_cnt = 0usize;
-    for (j, t) in tasks.into_iter().enumerate() {
+    let mut tasks = tasks.into_iter().enumerate();
+    while let Some((j, t)) = tasks.next() {
+        if is_cancelled(&cancel) {
+            for (_, remaining) in tasks {
+                remaining.abort();
+            }
+            break;
+        }
         let (i, fp, disp_name, disp_server, res) = match t.await {
             Ok(v) => v,
             // 任务 panic / 被取消：仍要发一个进度事件，否则前端那一行永远停在
@@ -760,6 +799,7 @@ pub async fn probe_all(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         plan,
         on_http,
         on_bw,
+        cancel,
     } = task;
 
     if !std::path::Path::new(bin).exists() {
@@ -771,6 +811,9 @@ pub async fn probe_all(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     ));
     let mut tasks = Vec::new();
     for p in proxies {
+        if is_cancelled(&cancel) {
+            break;
+        }
         let Ok(permit) = sem.clone().acquire_owned().await else {
             break;
         };
@@ -780,6 +823,9 @@ pub async fn probe_all(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         let Ok(global) = engine_process_sem().clone().acquire_owned().await else {
             break;
         };
+        if is_cancelled(&cancel) {
+            break;
+        }
         let p = p.clone();
         let bin = bin.to_string();
         let on_http = on_http.clone();
@@ -1035,6 +1081,7 @@ pub async fn detect_outbound_country(
         },
         on_http: None,
         on_bw: None,
+        cancel: None,
     })
     .await
     .into_iter()
@@ -1065,6 +1112,7 @@ pub async fn detect_unlock(
         },
         on_http: None,
         on_bw: None,
+        cancel: None,
     })
     .await
     .into_iter()

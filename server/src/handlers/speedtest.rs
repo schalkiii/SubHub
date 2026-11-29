@@ -11,8 +11,17 @@ use axum::{
     response::sse::Event,
     Json,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use subhub_core::Proxy;
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 pub(crate) async fn gist_upload(
     State(state): State<AppState>,
     Json(req): Json<GistUploadReq>,
@@ -255,6 +264,8 @@ pub(crate) async fn run_speedtest_sse(
     concurrency: usize,
 ) -> Sse<impl stream::Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SpeedEvent>();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stream_cancelled = cancelled.clone();
 
     tokio::spawn(async move {
         // Total progress units span the stages that actually run: TCP latency
@@ -270,6 +281,7 @@ pub(crate) async fn run_speedtest_sse(
         // TCP phase with a live-progress callback (runs in worker threads).
         let proxies_tcp = proxies.clone();
         let tx_tcp = tx.clone();
+        let tcp_cancelled = cancelled.clone();
         let tcp_results = tokio::task::spawn_blocking(move || {
             let cb = move |p: subhub_core::speedtest::TestProgress| -> bool {
                 // 回环节点（127.*/localhost/::1 等）的「带宽」只是往本地 socket
@@ -283,26 +295,32 @@ pub(crate) async fn run_speedtest_sse(
                 // send 失败 == 前端已断开（rx 被 drop）。把这个结果回传给
                 // `tcp_ping_all` 作为取消信号：几千节点的测速不再在没人看的
                 // 页面上继续跑完。
-                tx_tcp
-                    .send(SpeedEvent::Progress(ProgressView {
-                        done: p.done,
-                        total: unit_total,
-                        name: p.name,
-                        fingerprint: Some(p.fingerprint.clone()),
-                        available: p.available,
-                        latency_ms: p.latency_ms,
-                        tcp_latency_ms: p.latency_ms,
-                        http_latency_ms: None,
-                        bandwidth_bps,
-                        server: p.server,
-                        phase: "tcp".to_string(),
-                    }))
-                    .is_ok()
+                let sent = tx_tcp.send(SpeedEvent::Progress(ProgressView {
+                    done: p.done,
+                    total: unit_total,
+                    name: p.name,
+                    fingerprint: Some(p.fingerprint.clone()),
+                    available: p.available,
+                    latency_ms: p.latency_ms,
+                    tcp_latency_ms: p.latency_ms,
+                    http_latency_ms: None,
+                    bandwidth_bps,
+                    server: p.server,
+                    phase: "tcp".to_string(),
+                }));
+                if sent.is_err() {
+                    tcp_cancelled.store(true, Ordering::Relaxed);
+                }
+                sent.is_ok()
             };
             subhub_core::tcp_ping_all(&proxies_tcp, timeout_ms, concurrency, Some(&cb))
         })
         .await
         .unwrap_or_default();
+
+        if cancelled.load(Ordering::Relaxed) || tcp_results.len() < proxies.len() {
+            return;
+        }
 
         // Engine phase (real HTTP latency) when an engine is set. Each node
         // fires a progress tick so the bar keeps advancing through this stage.
@@ -311,6 +329,7 @@ pub(crate) async fn run_speedtest_sse(
             let http_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let http_off = node_count as usize;
             let ut = unit_total;
+            let cancelled_for_http = cancelled.clone();
             let on_http: Option<Arc<dyn Fn(engine::EngineProgress) + Send + Sync>> = if has_engine {
                 let tx = tx_http.clone();
                 let c = http_counter.clone();
@@ -324,25 +343,43 @@ pub(crate) async fn run_speedtest_sse(
                     // 让前端在引擎阶段就能看到节点逐个亮起/变红。
                     let http_ok = prog.http_latency.flatten().is_some();
                     let http_lat = prog.http_latency.flatten();
-                    let _ = tx.send(SpeedEvent::Progress(ProgressView {
-                        done: http_off + d as usize,
-                        total: ut,
-                        name: prog.name,
-                        fingerprint: Some(prog.fingerprint.clone()),
-                        available: http_ok,
-                        latency_ms: http_lat,
-                        tcp_latency_ms: None,
-                        http_latency_ms: http_lat,
-                        bandwidth_bps: None,
-                        server,
-                        phase: "http".to_string(),
-                    }));
+                    if tx
+                        .send(SpeedEvent::Progress(ProgressView {
+                            done: http_off + d as usize,
+                            total: ut,
+                            name: prog.name,
+                            fingerprint: Some(prog.fingerprint.clone()),
+                            available: http_ok,
+                            latency_ms: http_lat,
+                            tcp_latency_ms: None,
+                            http_latency_ms: http_lat,
+                            bandwidth_bps: None,
+                            server,
+                            phase: "http".to_string(),
+                        }))
+                        .is_err()
+                    {
+                        cancelled_for_http.store(true, Ordering::Relaxed);
+                    }
                 }))
             } else {
                 None
             };
-            run_engine_passes(&state, &proxies, timeout_ms, concurrency, on_http, None).await
+            run_engine_passes(
+                &state,
+                &proxies,
+                timeout_ms,
+                concurrency,
+                on_http,
+                None,
+                Some(cancelled.clone()),
+            )
+            .await
         };
+
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
 
         let removed = persist_results(&state, &proxies, &tcp_results, &http, &bw);
         persist_all(&state);
@@ -374,15 +411,18 @@ pub(crate) async fn run_speedtest_sse(
         }));
     });
 
-    Sse::new(stream::unfold(rx, |mut rx| async move {
-        match rx.recv().await {
-            Some(ev) => {
-                let data = serde_json::to_string(&ev).unwrap_or_default();
-                Some((Ok(Event::default().data(data)), rx))
+    Sse::new(stream::unfold(
+        (rx, CancelOnDrop(stream_cancelled)),
+        |(mut rx, cancel_guard)| async move {
+            match rx.recv().await {
+                Some(ev) => {
+                    let data = serde_json::to_string(&ev).unwrap_or_default();
+                    Some((Ok(Event::default().data(data)), (rx, cancel_guard)))
+                }
+                None => None,
             }
-            None => None,
-        }
-    }))
+        },
+    ))
     .keep_alive(axum::response::sse::KeepAlive::default())
 }
 
@@ -459,6 +499,17 @@ fn gist_file_name(format: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::gist_file_name;
+    use super::CancelOnDrop;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn dropping_sse_stream_marks_speedtest_cancelled() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let guard = CancelOnDrop(cancelled.clone());
+        drop(guard);
+        assert!(cancelled.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn gist_file_name_matches_format() {

@@ -320,13 +320,12 @@ mod tests {
         // 绑定本地监听，accept 后保持连接即可；tcp_ping 应能连上并返回延迟。
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            if let Ok((mut s, _)) = listener.accept() {
+        let _acceptor = std::thread::spawn(move || {
+            while let Ok((mut s, _)) = listener.accept() {
                 let _ = s.read(&mut [0u8; 8]);
             }
         });
         let res = tcp_ping("127.0.0.1", port, Duration::from_millis(2000));
-        let _ = handle.join();
         let (lat, _bw) = res.expect("本地监听应可达");
         assert!(lat.as_millis() < 2000, "loopback 延迟应极小");
     }

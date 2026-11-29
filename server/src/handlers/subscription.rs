@@ -6,8 +6,8 @@
 use crate::*;
 use crate::{
     client_with_proxy, engine_bin_of, fetch_subscription_text, now_ms, persist_all,
-    persist_results, redact_url, run_speedtest_core, sub_name_from_url, sub_to_summary,
-    usage_from_sources, LockExt, UsageTuple,
+    persist_results, run_speedtest_core, sub_name_from_url, sub_to_summary, usage_from_sources,
+    LockExt, UsageTuple,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -17,6 +17,40 @@ use axum::{
 use subhub_core::{parse_subscription, Proxy, Subscription};
 pub(crate) async fn health() -> &'static str {
     "ok"
+}
+
+fn subscription_body_shape(text: &str) -> &'static str {
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if text.starts_with('{') || text.starts_with('[') {
+        "json"
+    } else if text.starts_with("proxies:") {
+        "yaml"
+    } else if text.contains("://") {
+        "uri-list"
+    } else {
+        "unknown"
+    }
+}
+
+fn redact_subscription_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "invalid-url".to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    format!("{scheme}://{host_port}")
+}
+
+fn empty_subscription_warning(url: &str, text: &str) -> String {
+    format!(
+        "  [subhub] warning: 0 nodes parsed from {} ({} bytes, shape={}); body omitted to avoid leaking credentials",
+        redact_subscription_url(url),
+        text.len(),
+        subscription_body_shape(text)
+    )
 }
 
 /// 把一个「添加订阅」输入框中的条目展开为 0..N 个订阅 URL。
@@ -142,19 +176,9 @@ pub(crate) async fn add_subscriptions(
                     } else {
                         None
                     };
-                    eprintln!("fetched {}: {n} nodes", redact_url(&url));
+                    eprintln!("fetched {}: {n} nodes", redact_subscription_url(&url));
                     if n == 0 {
-                        // Diagnostics: a 200 response that parsed to zero nodes is
-                        // almost always an unrecognised body format (e.g. a base64
-                        // flavour or a clash key we don't unwrap). Dump the first
-                        // 400 bytes so the operator can identify the shape.
-                        let snippet: String = text.chars().take(400).collect();
-                        eprintln!(
-                            "  [subhub] warning: 0 nodes parsed from {}. body prefix ({}B): {:?}",
-                            redact_url(&url),
-                            snippet.len(),
-                            snippet
-                        );
+                        eprintln!("{}", empty_subscription_warning(&url, &text));
                     }
                 }
                 Err(e) => {
@@ -687,13 +711,7 @@ pub(crate) async fn do_refresh_one(state: &AppState, id: &str) -> Option<serde_j
                 let proxies = parse_subscription(&text);
                 usage_hint = Some(usage_from_sources(&userinfo, &text));
                 if proxies.is_empty() {
-                    let snippet: String = text.chars().take(400).collect();
-                    eprintln!(
-                        "  [subhub] warning: refresh of {} parsed 0 nodes. body prefix ({}B): {:?}",
-                        redact_url(&url),
-                        snippet.len(),
-                        snippet
-                    );
+                    eprintln!("{}", empty_subscription_warning(&url, &text));
                     // A 200 response that parses to zero nodes is treated as a
                     // failed refresh: replacing the node list with an empty one
                     // would silently wipe a working subscription on a transient
@@ -794,5 +812,24 @@ pub(crate) async fn refresh_subscription(
         // 与删除 / 单订阅测速保持一致：不存在的 id 返回 404，而不是
         // 200 + status:error 让调用方误以为请求成功。
         None => Err((StatusCode::NOT_FOUND, "subscription not found".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_subscription_warning_omits_body_and_credentials() {
+        let message = empty_subscription_warning(
+            "https://user:password@example.com/sub/CANARY_PATH?token=CANARY_TOKEN",
+            "CANARY_BODY vmess://secret",
+        );
+        assert!(!message.contains("CANARY_BODY"));
+        assert!(!message.contains("CANARY_PATH"));
+        assert!(!message.contains("CANARY_TOKEN"));
+        assert!(!message.contains("password"));
+        assert!(message.contains("bytes"));
+        assert!(message.contains("shape=uri-list"));
     }
 }

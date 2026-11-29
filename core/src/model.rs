@@ -910,20 +910,20 @@ impl Proxy {
     ///   - Wireguard/Other: uuid|password|sni|host|network|path
     ///
     /// A `|` inside any field — including `name` and `server`, which real
-    /// subscriptions do contain (e.g. `🇺🇸美国-电信|5倍`) — is escaped to `#` so a
-    /// value containing the separator can never be mistaken for a field
-    /// boundary and make two different nodes look identical. `name` is part of
-    /// the fingerprint, so renaming a node intentionally changes its identity
-    /// and its previous test results are not carried over.
+    /// subscriptions do contain (e.g. `🇺🇸美国-电信|5倍`) — is escaped together
+    /// with backslashes so the separator cannot be mistaken for a field
+    /// boundary and distinct values cannot collapse into the same fingerprint.
+    /// `name` is part of the fingerprint, so renaming a node intentionally
+    /// changes its identity and its previous test results are not carried over.
     pub fn fingerprint(&self) -> String {
-        let s = |o: &Option<String>| o.clone().unwrap_or_default().replace('|', "#");
+        let esc = |v: &str| v.replace('\\', "\\\\").replace('|', "\\|");
+        let s = |o: &Option<String>| esc(&o.clone().unwrap_or_default());
         let b = |o: &Option<bool>| {
             o.map(|v| if v { "1" } else { "0" })
                 .unwrap_or_default()
                 .to_string()
         };
         let n = |o: &Option<u32>| o.unwrap_or_default().to_string();
-        let esc = |v: &str| v.replace('|', "#");
 
         let mut cred = match self.type_ {
             ProxyType::Vmess | ProxyType::Vless | ProxyType::Tuic => format!(
@@ -939,7 +939,10 @@ impl Proxy {
             ),
             ProxyType::Ss => format!(
                 "{}|{}",
-                self.ss_method_value().unwrap_or_default().replace('|', "#"),
+                self.ss_method_value()
+                    .unwrap_or_default()
+                    .replace('\\', "\\\\")
+                    .replace('|', "\\|"),
                 s(&self.password)
             ),
             ProxyType::Trojan
@@ -978,35 +981,61 @@ impl Proxy {
             ProxyType::Vmess | ProxyType::Vless | ProxyType::Tuic
         ) {
             if let Some(h) = self.host.as_deref().filter(|s| !s.is_empty()) {
-                extra.push(format!("h={}", h.replace('|', "#")));
+                extra.push(format!("h={}", h.replace('\\', "\\\\").replace('|', "\\|")));
             }
             if let Some(svc) = self.service_name.as_deref().filter(|s| !s.is_empty()) {
-                extra.push(format!("svc={}", svc.replace('|', "#")));
+                extra.push(format!(
+                    "svc={}",
+                    svc.replace('\\', "\\\\").replace('|', "\\|")
+                ));
             }
             if self.reality {
                 extra.push("reality".to_string());
                 if let Some(pk) = self.reality_public_key.as_deref().filter(|s| !s.is_empty()) {
-                    extra.push(format!("pk={}", pk.replace('|', "#")));
+                    extra.push(format!(
+                        "pk={}",
+                        pk.replace('\\', "\\\\").replace('|', "\\|")
+                    ));
                 }
                 if let Some(sid) = self.reality_short_id.as_deref().filter(|s| !s.is_empty()) {
-                    extra.push(format!("sid={}", sid.replace('|', "#")));
+                    extra.push(format!(
+                        "sid={}",
+                        sid.replace('\\', "\\\\").replace('|', "\\|")
+                    ));
                 }
+            }
+        }
+        if self.type_ == ProxyType::Trojan {
+            if let Some(svc) = self.service_name.as_deref().filter(|s| !s.is_empty()) {
+                extra.push(format!("svc={}", esc(svc)));
             }
         }
         if self.type_ == ProxyType::Ss {
             if let Some(plugin) = self.plugin.as_deref().filter(|s| !s.is_empty()) {
-                extra.push(format!("plugin={}", plugin.replace('|', "#")));
+                extra.push(format!(
+                    "plugin={}",
+                    plugin.replace('\\', "\\\\").replace('|', "\\|")
+                ));
             }
             if let Some(opts) = self.plugin_opts.as_deref().filter(|s| !s.is_empty()) {
-                extra.push(format!("opts={}", opts.replace('|', "#")));
+                extra.push(format!(
+                    "opts={}",
+                    opts.replace('\\', "\\\\").replace('|', "\\|")
+                ));
             }
         }
         if self.type_ == ProxyType::Hysteria2 {
             if let Some(obfs) = self.obfs.as_deref().filter(|s| !s.is_empty()) {
-                extra.push(format!("obfs={}", obfs.replace('|', "#")));
+                extra.push(format!(
+                    "obfs={}",
+                    obfs.replace('\\', "\\\\").replace('|', "\\|")
+                ));
             }
             if let Some(pw) = self.obfs_password.as_deref().filter(|s| !s.is_empty()) {
-                extra.push(format!("opw={}", pw.replace('|', "#")));
+                extra.push(format!(
+                    "opw={}",
+                    pw.replace('\\', "\\\\").replace('|', "\\|")
+                ));
             }
             if let Some(up) = self.up_mbps {
                 extra.push(format!("up={up}"));
@@ -1017,15 +1046,26 @@ impl Proxy {
         }
         if let Some(alpn) = &self.alpn {
             if !alpn.is_empty() {
-                extra.push(format!("alpn={}", alpn.join(",").replace('|', "#")));
+                let alpn = alpn
+                    .iter()
+                    .map(|value| esc(value).replace(',', "\\,"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                extra.push(format!("alpn={alpn}"));
             }
         }
         if self.type_ == ProxyType::Tuic {
             if let Some(cc) = &self.congestion_control {
-                extra.push(format!("cc={}", cc.replace('|', "#")));
+                extra.push(format!(
+                    "cc={}",
+                    cc.replace('\\', "\\\\").replace('|', "\\|")
+                ));
             }
             if let Some(mode) = &self.udp_relay_mode {
-                extra.push(format!("urm={}", mode.replace('|', "#")));
+                extra.push(format!(
+                    "urm={}",
+                    mode.replace('\\', "\\\\").replace('|', "\\|")
+                ));
             }
             if let Some(v) = self.udp_over_stream {
                 extra.push(format!("uos={}", if v { "1" } else { "0" }));
@@ -1573,6 +1613,55 @@ mod tests {
             b.fingerprint(),
             "名字/地址里的 | 不得冒充字段边界"
         );
+    }
+
+    #[test]
+    fn fingerprint_escapes_pipe_hash_and_backslash() {
+        let mut a = Proxy::new("a|b".into(), ProxyType::Ss, "h".into(), 8388);
+        a.password = Some("x|y".into());
+
+        let mut b = a.clone();
+        b.name = "a#b".into();
+        assert_ne!(a.fingerprint(), b.fingerprint(), "名称中的 | 与 # 不得碰撞");
+
+        let mut c = a.clone();
+        c.password = Some("x#y".into());
+        assert_ne!(a.fingerprint(), c.fingerprint(), "密码中的 | 与 # 不得碰撞");
+
+        let mut d = a.clone();
+        d.name = r"a\b".into();
+        assert_ne!(a.fingerprint(), d.fingerprint(), "反斜杠必须参与转义");
+
+        let mut e = a.clone();
+        e.password = Some(r"x\y".into());
+        assert_ne!(
+            a.fingerprint(),
+            e.fingerprint(),
+            "密码中的反斜杠必须参与转义"
+        );
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_trojan_grpc_service_name() {
+        let mut a = Proxy::new("T".into(), ProxyType::Trojan, "h".into(), 443);
+        a.password = Some("pw".into());
+        a.network = Some("grpc".into());
+        a.service_name = Some("svc-a".into());
+
+        let mut b = a.clone();
+        b.service_name = Some("svc-b".into());
+        assert_ne!(a.fingerprint(), b.fingerprint());
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_alpn_list_boundaries() {
+        let mut a = Proxy::new("V".into(), ProxyType::Vless, "h".into(), 443);
+        a.uuid = Some("u".into());
+        a.alpn = Some(vec!["a,b".into()]);
+
+        let mut b = a.clone();
+        b.alpn = Some(vec!["a".into(), "b".into()]);
+        assert_ne!(a.fingerprint(), b.fingerprint());
     }
 
     #[test]

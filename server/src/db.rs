@@ -243,18 +243,13 @@ impl Db {
     ///
     /// `rows` arrives pre-serialized: `persist_all` serializes while it already
     /// holds the store lock instead of deep-cloning every node just to write it.
-    pub fn save_rows(&self, rows: &[(String, String)]) {
-        let mut conn = match self.connect() {
-            Some(c) => c,
-
-            None => return,
-        };
-
-        let tx = match conn.transaction() {
-            Ok(t) => t,
-
-            Err(_) => return,
-        };
+    pub fn save_rows(&self, rows: &[(String, String)]) -> Result<(), String> {
+        let mut conn = self
+            .connect()
+            .ok_or_else(|| "无法打开数据库连接".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开始订阅写入事务失败: {e}"))?;
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -266,19 +261,23 @@ impl Db {
         // 一次性读回每行的摘要（两个整数）用于比对：跳过内容未变的行而不必把
         // 整段 JSON 拉回内存再逐字符比。
         let prior: std::collections::HashMap<String, (i64, i64)> = if self.hashed {
-            match tx.prepare("SELECT id, len, hash FROM subscriptions") {
-                Ok(mut stmt) => stmt
-                    .query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?),
-                        ))
-                    })
-                    .map(|rows| rows.flatten().collect())
-                    .unwrap_or_default(),
-
-                Err(_) => Default::default(),
+            let mut stmt = tx
+                .prepare("SELECT id, len, hash FROM subscriptions")
+                .map_err(|e| format!("读取订阅摘要失败: {e}"))?;
+            let mut prior = std::collections::HashMap::new();
+            for row in stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?),
+                    ))
+                })
+                .map_err(|e| format!("读取订阅摘要失败: {e}"))?
+            {
+                let (id, fp) = row.map_err(|e| format!("读取订阅摘要失败: {e}"))?;
+                prior.insert(id, fp);
             }
+            prior
         } else {
             Default::default()
         };
@@ -286,7 +285,6 @@ impl Db {
         for (id, data) in rows {
             kept.insert(id.clone());
             // 内容未变的行保持原样：一轮测速里通常只有个别订阅发生变化。
-            // 摘要列不可用（只读库等异常）时退回无条件重写。
             let fp = content_fingerprint(data);
             if self.hashed && prior.get(id.as_str()).is_some_and(|prev| *prev == fp) {
                 continue;
@@ -302,29 +300,28 @@ impl Db {
                     params![id, data, now],
                 )
             };
-            if let Err(e) = res {
-                eprintln!("DB 持久化失败(写入订阅 {id}): {e}");
-            }
+            res.map_err(|e| format!("写入订阅 {id} 失败: {e}"))?;
         }
 
         // 删除已从内存 store 里消失的订阅（手动删除 / 自动清理）。
-        let existing: Vec<String> = match tx.prepare("SELECT id FROM subscriptions") {
-            Ok(mut stmt) => stmt
+        let existing: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM subscriptions")
+                .map_err(|e| format!("读取订阅列表失败: {e}"))?;
+            let mapped = stmt
                 .query_map([], |r| r.get::<_, String>(0))
-                .map(|rows| rows.flatten().collect())
-                .unwrap_or_default(),
-
-            Err(_) => Vec::new(),
+                .map_err(|e| format!("读取订阅列表失败: {e}"))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("读取订阅列表失败: {e}"))?
         };
         for gone in existing.iter().filter(|id| !kept.contains(id.as_str())) {
-            if let Err(e) = tx.execute("DELETE FROM subscriptions WHERE id = ?1", params![gone]) {
-                eprintln!("DB 持久化失败(删除订阅 {gone}): {e}");
-            }
+            tx.execute("DELETE FROM subscriptions WHERE id = ?1", params![gone])
+                .map_err(|e| format!("删除订阅 {gone} 失败: {e}"))?;
         }
 
-        if let Err(e) = tx.commit() {
-            eprintln!("DB 持久化提交失败(订阅未保存!): {e}");
-        }
+        tx.commit()
+            .map_err(|e| format!("提交订阅写入事务失败: {e}"))
     }
 
     /// Serialize and snapshot the whole store. Prefer [`Db::save_rows`] when the
@@ -341,7 +338,9 @@ impl Db {
                 }
             })
             .collect();
-        self.save_rows(&rows);
+        if let Err(e) = self.save_rows(&rows) {
+            eprintln!("DB 持久化失败: {e}");
+        }
     }
 
     /// Read a single key/value setting from the `meta` table (e.g. the global
@@ -413,6 +412,37 @@ mod tests {
         assert_eq!(loaded[0].proxies.len(), 1);
         assert_eq!(loaded[0].proxies[0].server, "1.1.1.1");
         assert_eq!(loaded[0].proxies[0].available, Some(true));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn save_rows_rolls_back_all_changes_on_write_failure() {
+        let (db, path) = temp_db();
+        let a = Subscription::new("A".into(), "https://a.example/sub".into(), vec![]);
+        db.save_all(std::slice::from_ref(&a));
+
+        let mut changed = a.clone();
+        changed.name = "A-changed".into();
+        let mut b = Subscription::new("B".into(), "https://b.example/sub".into(), vec![]);
+        b.id = "fail-b".into();
+        let rows = vec![
+            (a.id.clone(), serde_json::to_string(&changed).unwrap()),
+            (b.id.clone(), serde_json::to_string(&b).unwrap()),
+        ];
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TRIGGER fail_b BEFORE INSERT ON subscriptions \
+                 WHEN NEW.id = 'fail-b' BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert!(db.save_rows(&rows).is_err(), "forced write must fail");
+        let loaded = db.load_all();
+        assert_eq!(loaded.len(), 1, "failed transaction must not insert B");
+        assert_eq!(loaded[0].name, "A", "failed transaction must roll back A");
         cleanup(&path);
     }
 

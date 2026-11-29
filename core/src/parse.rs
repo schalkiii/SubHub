@@ -489,6 +489,7 @@ fn from_clash_value(v: &serde_yaml::Value) -> Option<Proxy> {
         "vless" => ProxyType::Vless,
         "hysteria2" | "hysteria-2" => ProxyType::Hysteria2,
         "tuic" => ProxyType::Tuic,
+        "anytls" => ProxyType::AnyTls,
         "socks5" | "socks" => ProxyType::Socks5,
         "http" => ProxyType::Http,
         "wireguard" => ProxyType::Wireguard,
@@ -546,6 +547,10 @@ fn from_clash_value(v: &serde_yaml::Value) -> Option<Proxy> {
     p.down_mbps = mbps("down");
     p.network = as_str(v, "network").map(str::to_string);
     p.tls = v.get("tls").and_then(|x| x.as_bool());
+    if type_ == ProxyType::AnyTls {
+        // AnyTLS 始终基于 TLS，不能由 YAML 中的 tls 字段关闭。
+        p.tls = Some(true);
+    }
     p.sni = as_str(v, "sni")
         .or_else(|| as_str(v, "servername"))
         .map(str::to_string);
@@ -632,6 +637,7 @@ fn parse_singbox_json(s: &str) -> Result<Vec<Proxy>, serde_json::Error> {
                 "hysteria2" => ProxyType::Hysteria2,
                 "tuic" => ProxyType::Tuic,
                 "socks" => ProxyType::Socks5,
+                "http" => ProxyType::Http,
                 "wireguard" => ProxyType::Wireguard,
                 // 未知类型落到 `Other` 而不是丢弃：与 clash 分支口径一致，
                 // 由导出侧统一过滤，用户至少能在节点列表里看到它。
@@ -1213,9 +1219,8 @@ fn parse_vless(body: &str, name: Option<String>) -> Option<Proxy> {
         .or_else(|| a.query.get("network"))
         .cloned();
     let security = a.query.get("security").map(String::as_str).unwrap_or("");
-    // 大小写不敏感：`?Security=None` 按精确比较会被当成「声明了某个安全层」，
-    // 于是明文节点被强制加 TLS。
-    p.tls = Some(!security.eq_ignore_ascii_case("none"));
+    // 缺省 security 等于 none；显式值大小写不敏感，不能把 None 当成启用了安全层。
+    p.tls = Some(!security.is_empty() && !security.eq_ignore_ascii_case("none"));
     if security.eq_ignore_ascii_case("reality") {
         p.reality = true;
         p.reality_public_key = a.query.get("pbk").cloned().filter(|s| !s.is_empty());
@@ -1250,6 +1255,7 @@ fn parse_trojan(body: &str, name: Option<String>) -> Option<Proxy> {
     p.network = a.query.get("type").cloned();
     p.path = a.query.get("path").cloned();
     p.host = a.query.get("host").cloned();
+    p.service_name = a.query.get("servicename").cloned();
     p.fingerprint = a.query.get("fp").cloned();
     p.alpn = parse_alpn(a.query.get("alpn"));
     p.skip_cert_verify = a
@@ -1715,6 +1721,30 @@ mod tests {
     }
 
     #[test]
+    fn clash_anytls_yaml_is_parsed_and_exportable() {
+        let yaml = r#"proxies:
+  - name: AnyTLS
+    type: anytls
+    server: anytls.example.com
+    port: 443
+    password: fixture-password
+    sni: tls.example.com
+    client-fingerprint: chrome
+    skip-cert-verify: true
+  - name: Incomplete
+    type: anytls
+    server: incomplete.example.com
+    port: 443
+"#;
+        let out = parse_subscription(yaml);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].type_, ProxyType::AnyTls);
+        assert_eq!(out[0].tls, Some(true));
+        assert!(out[0].is_exportable());
+        assert!(!out[1].is_exportable());
+    }
+
+    #[test]
     fn base64_of_anytls_uri_list_is_decoded() {
         // The real-world failing case: the body is base64 of an `anytls://`
         // URI list. The old `is_known_scheme` set did not include `anytls`, so
@@ -2028,6 +2058,47 @@ mod tests {
     }
 
     #[test]
+    fn singbox_http_outbound_round_trips() {
+        let mut plain = Proxy::new("Plain".into(), ProxyType::Http, "http.example".into(), 8080);
+        plain.extra = Some(serde_json::json!({ "user": "alice" }));
+        plain.password = Some("plain-password".into());
+
+        let mut secure = Proxy::new(
+            "Secure".into(),
+            ProxyType::Http,
+            "https.example".into(),
+            8443,
+        );
+        secure.extra = Some(serde_json::json!({ "user": "bob" }));
+        secure.password = Some("secure-password".into());
+        secure.tls = Some(true);
+        secure.sni = Some("tls.example".into());
+
+        let exported = crate::export::to_singbox_json(&[plain, secure]);
+        let back = parse_subscription(&exported);
+        assert_eq!(back.len(), 2);
+
+        let plain = back.iter().find(|p| p.name == "Plain").unwrap();
+        assert_eq!(plain.type_, ProxyType::Http);
+        assert_eq!(plain.tls, Some(false));
+        assert_eq!(plain.password.as_deref(), Some("plain-password"));
+        assert_eq!(
+            plain.extra.as_ref().unwrap().get("user").unwrap().as_str(),
+            Some("alice")
+        );
+
+        let secure = back.iter().find(|p| p.name == "Secure").unwrap();
+        assert_eq!(secure.type_, ProxyType::Http);
+        assert_eq!(secure.tls, Some(true));
+        assert_eq!(secure.password.as_deref(), Some("secure-password"));
+        assert_eq!(secure.sni.as_deref(), Some("tls.example"));
+        assert_eq!(
+            secure.extra.as_ref().unwrap().get("user").unwrap().as_str(),
+            Some("bob")
+        );
+    }
+
+    #[test]
     fn singbox_socks_username_is_kept_and_unknown_type_becomes_other() {
         let json = r#"{
           "outbounds": [
@@ -2140,6 +2211,33 @@ mod tests {
             ("N1", "a.example", 443, "u-9", "ws", "/p")
         );
         assert_eq!(back[0].sni.as_deref(), Some("cdn.example"));
+    }
+
+    #[test]
+    fn trojan_grpc_service_name_survives_v2ray_export() {
+        let out = parse_subscription(
+            "trojan://synthetic-password@trojan.example:443?type=grpc&serviceName=svc&sni=trojan.example#TG",
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].service_name.as_deref(), Some("svc"));
+
+        let exported = crate::export::to_v2ray_json(&out);
+        let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(
+            value[0]["streamSettings"]["grpcSettings"]["serviceName"],
+            "svc"
+        );
+    }
+
+    #[test]
+    fn vless_uri_without_security_defaults_to_plaintext() {
+        let out = parse_subscription(
+            "vless://u-1@plain.example:443?type=tcp#Default\n\
+             vless://u-2@plain.example:443?type=tcp&Security=None#Explicit",
+        );
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|p| p.tls == Some(false)));
+        assert!(out.iter().all(|p| !p.reality));
     }
 
     #[test]

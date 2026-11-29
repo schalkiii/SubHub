@@ -203,12 +203,8 @@ pub struct AppState {
     /// 启动时探测到的本机局域网 IP（只读，供 WebUI 预填外部访问地址）。
     pub lan_ip: Option<String>,
 
-    /// Serializes DB writes so two `save_all` transactions (each a
-    /// DELETE + full re-INSERT of the subscription set) can never interleave
-    /// and corrupt — or partially clobber — the persisted data. Mutations
-    /// already go to the shared in-memory store in-place, so this is
-    /// defense-in-depth against interleaved transactions, not a lost-update
-    /// fix (that class is already avoided by the in-place mutation model).
+    /// 串行化“取内存快照 + 写入 SQLite”整个动作，避免旧快照最后覆盖新快照。
+    /// 锁顺序固定为 persist_lock → store，禁止反向持有。
     pub persist_lock: Arc<Mutex<()>>,
 }
 
@@ -916,7 +912,7 @@ async fn run_speedtest_core(
 
     let t_engine = std::time::Instant::now();
     let (engine_http, engine_bw) =
-        run_engine_passes(state, proxies, timeout_ms, concurrency, None, None).await;
+        run_engine_passes(state, proxies, timeout_ms, concurrency, None, None, None).await;
     eprintln!(
         "[speedtest][perf] engine 阶段: {:.1}s",
         t_engine.elapsed().as_secs_f64()
@@ -941,6 +937,8 @@ async fn run_engine_passes(
     on_http: Option<Arc<dyn Fn(engine::EngineProgress) + Send + Sync>>,
 
     on_bw: Option<Arc<dyn Fn(String) + Send + Sync>>,
+
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> (Vec<Option<Option<u64>>>, Vec<Option<Option<f64>>>) {
     let engine_bin = engine_bin_of(state);
 
@@ -972,6 +970,7 @@ async fn run_engine_passes(
             },
             on_http,
             on_bw,
+            cancel,
         })
         .await;
 
@@ -1212,6 +1211,7 @@ fn persist_results(
                 !(p.available == Some(false) && u64::from(p.consecutive_failures) >= threshold)
             });
             removed += before - sub.proxies.len();
+            sub.health.recompute(&sub.proxies);
         }
 
         // 维护「最后有可用节点」时间戳：只要有任一节点当前可用，即刷新该时间。
@@ -1230,11 +1230,9 @@ fn persist_results(
 /// user never loses subscriptions / speed-test results on restart.
 fn persist_all(state: &AppState) {
     if let Some(db) = &state.db {
-        // Serialize while the store lock is already held instead of
-        // deep-cloning the whole store first: `save_rows` needs
-        // `(id, json)` pairs, so the clone was a full copy of every node
-        // (thousands of `Proxy`, each with ~15 optional strings) purely to
-        // produce bytes that were about to be serialized anyway.
+        // 必须先拿持久化锁再取快照：否则旧快照可能在新快照写入后才落盘，
+        // 重启后恢复出已删除或已过期的数据。
+        let _persist_guard = state.persist_lock.lock_ok();
         let rows: Vec<(String, String)> = {
             let subs = state.store.lock_ok();
 
@@ -1250,10 +1248,9 @@ fn persist_all(state: &AppState) {
                 .collect()
         };
 
-        // Serialize DB writes so concurrent `save_rows` transactions can't
-        // interleave and leave the snapshot half-applied.
-        let _g = state.persist_lock.lock_ok();
-        db.save_rows(&rows);
+        if let Err(e) = db.save_rows(&rows) {
+            eprintln!("DB 持久化失败: {e}");
+        }
     }
 }
 
@@ -2280,6 +2277,12 @@ mod tests {
         p.password = Some("pw".to_string());
         p.method = Some("aes-256-gcm".to_string());
         state.store.lock_ok()[0].proxies.push(p.clone());
+        {
+            let mut guard = state.store.lock_ok();
+            let proxies = guard[0].proxies.clone();
+            guard[0].health.recompute(&proxies);
+        }
+        assert_eq!(state.store.lock_ok()[0].health.node_count, 1);
 
         let down = |p: &Proxy| SpeedTestResult {
             fingerprint: p.fingerprint(),
@@ -2315,6 +2318,11 @@ mod tests {
             state.store.lock_ok()[0].proxies.len(),
             0,
             "removed at threshold"
+        );
+        assert_eq!(
+            state.store.lock_ok()[0].health.node_count,
+            0,
+            "removed nodes must be reflected in derived health"
         );
 
         // A success resets the counter (a flaky node is not removed after one blip).
