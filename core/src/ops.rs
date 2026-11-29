@@ -226,17 +226,23 @@ pub fn apply(proxies: &[Proxy], t: &Transform) -> Result<Vec<Proxy>, String> {
             }),
             "speed" => out.sort_by(|a, b| {
                 // higher bandwidth is better -> `desc` (default) = fastest first
-                avail_rank(a).cmp(&avail_rank(b)).then_with(|| {
-                    let av = a.download_speed_bps.unwrap_or(0.0);
-                    let bv = b.download_speed_bps.unwrap_or(0.0);
-                    if s.desc {
-                        // fastest first: b with the larger value ranks before a
-                        bv.partial_cmp(&av).unwrap_or(std::cmp::Ordering::Equal)
-                    } else {
-                        // slowest first
-                        av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-                    }
-                })
+                let finite =
+                    |proxy: &Proxy| proxy.download_speed_bps.filter(|value| value.is_finite());
+                let missing_rank = |proxy: &Proxy| u8::from(finite(proxy).is_none());
+                avail_rank(a)
+                    .cmp(&avail_rank(b))
+                    .then_with(|| missing_rank(a).cmp(&missing_rank(b)))
+                    .then_with(|| {
+                        let av = finite(a).unwrap_or(0.0);
+                        let bv = finite(b).unwrap_or(0.0);
+                        if s.desc {
+                            // fastest first: b with the larger value ranks before a
+                            bv.partial_cmp(&av).unwrap_or(std::cmp::Ordering::Equal)
+                        } else {
+                            // slowest first
+                            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                    })
             }),
             "type" => out.sort_by(|a, b| {
                 // `desc` 反转键序，但绝不反转「死节点沉底」——可用性优先是
@@ -778,6 +784,57 @@ mod tests {
             "available must outrank dead even with lower speed"
         );
         assert_eq!(out[1].name, "Dead");
+    }
+
+    #[test]
+    fn sort_speed_puts_non_finite_values_last_in_both_directions() {
+        let mut nodes = Vec::new();
+        for (name, value) in [
+            ("nan", Some(f64::NAN)),
+            ("fast", Some(100.0)),
+            ("slow", Some(10.0)),
+            ("inf", Some(f64::INFINITY)),
+            ("missing", None),
+        ] {
+            let mut proxy = node(name, "10.0.0.1", 1);
+            proxy.available = Some(true);
+            proxy.download_speed_bps = value;
+            nodes.push(proxy);
+        }
+        for desc in [true, false] {
+            let transform = Transform {
+                filters: vec![],
+                sort: Some(SortBy {
+                    key: "speed".into(),
+                    desc,
+                }),
+                rename: None,
+                min_bandwidth_bps: None,
+                max_latency_ms: None,
+            };
+            let output = apply(&nodes, &transform).unwrap();
+            let finite: Vec<_> = output
+                .iter()
+                .filter(|proxy| proxy.download_speed_bps.is_some_and(f64::is_finite))
+                .map(|proxy| proxy.name.as_str())
+                .collect();
+            assert_eq!(
+                finite,
+                if desc {
+                    vec!["fast", "slow"]
+                } else {
+                    vec!["slow", "fast"]
+                }
+            );
+            let names: Vec<_> = output.iter().map(|proxy| proxy.name.as_str()).collect();
+            assert_eq!(names[0], if desc { "fast" } else { "slow" }, "{names:?}");
+            assert!(
+                output[2..]
+                    .iter()
+                    .all(|proxy| !proxy.download_speed_bps.is_some_and(f64::is_finite)),
+                "{names:?}"
+            );
+        }
     }
 
     #[test]

@@ -182,7 +182,7 @@ pub(crate) async fn gist_upload(
     // 4) 持久化 gist_id，保证下次更新同一 Gist。
     *state.gist_id.lock_ok() = Some(final_id.clone());
     if let Some(db) = &state.db {
-        db.meta_set("gist_id", &final_id);
+        let _ = db.meta_set("gist_id", &final_id);
     }
 
     // 带上与格式匹配的文件名（yaml/json/conf/txt），让 GitHub 直接以正确

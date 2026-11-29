@@ -208,11 +208,16 @@ P22–P28（解析保真、引擎健壮性、数据一致性、隐私脱敏、�
 >   —— 默认拉取代理（「设置」页也可配，二者取其一），用于预填「拉取代理」并作为添加订阅时的兜底。
 > - `SUBHUB_BIND=127.0.0.1` —— 仅监听本机（默认
 >   `0.0.0.0`，允许局域网 / 公网其他设备访问 `/sub`）。
+> - `SUBHUB_ENGINE_TYPE=sing-box`（或 `mihomo`）—— 显式指定测速引擎类型；
+>   二进制改名后必须设置，否则按文件名猜测，未知名称默认按 mihomo 处理。
+> - `SUBHUB_ADMIN_TOKEN=<随机密钥>` —— 远程管理令牌。本机回环请求免登录；
+>   远端访问 `/api/*` 必须带 `Authorization: Bearer <密钥>`，未配置时远端
+>   管理 API 返回 503。公开 `/sub` 和 `/api/health` 始终匿名。
 >
-> **安全边界**：管理 API 与公开 `/sub` 共用监听地址，管理 API 没有登录鉴权。
-> 默认监听 `0.0.0.0` 时，能访问 3005 端口的人可能读取订阅、修改设置或执行测速；
-> `engine_bin` 还会运行本机程序。只在可信网络使用，不需要公开订阅时设置
-> `SUBHUB_BIND=127.0.0.1`。
+> **安全边界**：管理 API 与公开 `/sub` 共用监听地址。需要局域网管理时同时设置
+> `SUBHUB_BIND=0.0.0.0` 和强随机 `SUBHUB_ADMIN_TOKEN`；不需要公开订阅时设置
+> `SUBHUB_BIND=127.0.0.1`。同一机器只允许一个 SubHub 实例，第二个实例会直接
+> 退出，不会清理首个实例的测速引擎或覆盖数据库。
 >
 > - `SUBHUB_WEBUI_DIR=/path/to/webui` —— 覆盖静态 WebUI 目录（默认依次尝试源码
 >   `webui/`、exe 同级目录；都没有时使用 exe 内嵌副本）。
@@ -269,9 +274,11 @@ Releases：<https://github.com/schalkiii/SubHub/releases>。`v0.2.0`
 
 ## API（JSON）
 
-- **GET**；路径：`/api/health`；说明：健康检查
+- **GET**；路径：`/api/health`；说明：健康检查，返回
+  `{"status":"ok","test_mode":false}`；`test_mode` 仅在本机显式设置
+  `SUBHUB_TEST_MODE=1` 时为 `true`，供隔离 E2E 识别。
 - **GET**；路径：`/api/subscriptions`；说明：订阅来源列表（**含逐个健康度**：`status`
-  / `source_type` / `node_count` / `healthy_node_count` / `unknown_node_count` /
+  / `source_type` / `count` / `healthy` / `unknown` / `health_pct` /
   `avg_latency_ms` / `best_latency_ms` / `last_checked_at` / `last_updated_at` /
   `last_error`）
 - **POST**；路径：`/api/subscriptions`；说明：批量添加订阅（body:
@@ -287,7 +294,7 @@ Releases：<https://github.com/schalkiii/SubHub/releases>。`v0.2.0`
 - **GET**；路径：`/api/subscriptions/:id/speedtest`；说明：**对单个订阅单独重测**（不碰其他订阅）：返回 SSE
   流，事件与全局
   `/api/speedtest`
-  同构（`progress`/`done`），只测该订阅的节点；订阅不存在或无节点返回
+  同构（`Progress`/`Done`），只测该订阅的节点；订阅不存在或无节点返回
   404。订阅页卡片的「测速」按钮即调用此端点（区别于「刷新」——刷新不重测已有节点，此端点强制重测该订阅全部节点）
 - **DELETE**；路径：`/api/subscriptions/:id`；说明：删除某个订阅来源（不存在的 id 返回 404）
 - **PATCH**；路径：`/api/subscriptions/:id`；说明：**重命名订阅来源**（body:
@@ -378,11 +385,11 @@ Releases：<https://github.com/schalkiii/SubHub/releases>。`v0.2.0`
   `available==Some(false)`，复用自动刷新增量思路）、`ids`（可选，URL 编码的 JSON 数组字符串，形如
   `ids=["<fp1>","<fp2>"]`，**只测这些选中节点**，供节点页「测速选中」多选使用；用 JSON 数组而非分隔符拼接，避免
   fingerprint 内逗号（常见于 vless+ws 的 path）被误切导致匹配不到）。省略 `ids`
-  测当前范围全部节点；传 `[]` 表示不选择节点，直接返回空汇总。事件：`progress`（每个节点完成
+  测当前范围全部节点；传 `[]` 表示不选择节点，直接返回空汇总。事件：`Progress`（每个节点完成
   **任一阶段** 发一条，含
   `done/total/name/available/latency_ms/tcp_latency_ms/http_latency_ms/server/phase`；`bandwidth_bps`
   字段仍保留，但仅为 TCP 吞吐估算或 `null`，前端不展示），`phase` 为
-  `tcp`/`http`；`server` 为该节点 host，前端据其判定回环节点）与 `done`（汇总
+  `tcp`/`http`/`skip`；`server` 为该节点 host，前端据其判定回环节点）与 `Done`（汇总
   `tested/reachable/avg_latency_ms/with_http/removed/threshold`）。**进度总量覆盖全程**：无引擎时
   `total = 节点数`（仅 TCP）；配置引擎时 `total = 节点数 × 2`（TCP +
   HTTP 延迟各占一段；带宽探测已关闭，不再计入），所以进度条**真正到 100% 才结束**，不会在 TCP 完成后卡住。每个节点的 TCP 延迟 /
@@ -544,7 +551,7 @@ http://127.0.0.1:3005/sub?format=clash-meta&sort=latency&desc=1&rename_pat=.*HK-
   `protocol`)**；说明：`settings.vnext[].users[]` / `settings.servers[]` +
   `streamSettings`（`tlsSettings` / `realitySettings` / `wsSettings` /
   `grpcSettings` /
-  `httpSettings`）。**本项目导出的 v2ray 配置可再被导入**（裸数组形态同样支持）
+  `httpSettings`）。会展开全部目标与用户组合；**本项目导出的 v2ray 配置可再被导入**（裸数组形态同样支持）
 
 鲁棒性约定：UTF-8
 BOM、CRLF、行内注释与 HTML 错误页都不会让整份订阅解析成空；`?Type=ws&SNI=…`
@@ -917,7 +924,9 @@ Hetzner 分片（当前版本默认关闭带宽探测）—— 这些探测目�
 -- -D warnings && cargo test -p subhub-core -p subhub-server`。
 - 协议字段参考与映射：[`docs/protocol-reference-index.md`](docs/protocol-reference-index.md)。
 - 端到端脚本：`docs/test_subhub.py`。为避免误删真实订阅，脚本默认拒绝运行；
-  必须显式设置 `SUBHUB_TEST_ALLOW=1` 和本机隔离地址 `SUBHUB_TEST_BASE`。
+  必须显式设置 `SUBHUB_TEST_ALLOW=1`、本机隔离地址 `SUBHUB_TEST_BASE`，并只在
+  以 `SUBHUB_TEST_MODE=1` 启动的空库服务上运行。脚本会拒绝非空库，删除时只
+  选择本轮创建的订阅。
 
 ## License
 

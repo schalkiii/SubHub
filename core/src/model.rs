@@ -900,7 +900,8 @@ impl Proxy {
     ///
     /// 凭据部分包含所有会影响连接的字段，避免同名、同服务器、同端口的不同节点
     /// 被合并：
-    /// - VMess/VLESS/TUIC：uuid、network、sni、tls、path、alterId、cipher、flow。
+    /// - VMess/VLESS：uuid、network、sni、tls、path、alterId、cipher、flow。
+    /// - TUIC：uuid、network、sni、tls、path、alterId、cipher、flow、password。
     /// - SS：归一后的加密方法（`method` 或 `cipher`，见 [`Proxy::ss_method_value`]）
     ///   和 password。
     /// - Trojan/Hysteria2/SOCKS5/HTTP：password、sni、host、network、path。
@@ -919,7 +920,7 @@ impl Proxy {
         let n = |o: &Option<u32>| o.unwrap_or_default().to_string();
 
         let mut cred = match self.type_ {
-            ProxyType::Vmess | ProxyType::Vless | ProxyType::Tuic => format!(
+            ProxyType::Vmess | ProxyType::Vless => format!(
                 "{}|{}|{}|{}|{}|{}|{}|{}",
                 s(&self.uuid),
                 s(&self.network),
@@ -929,6 +930,18 @@ impl Proxy {
                 n(&self.alter_id),
                 s(&self.cipher),
                 s(&self.flow)
+            ),
+            ProxyType::Tuic => format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                s(&self.uuid),
+                s(&self.network),
+                s(&self.sni),
+                b(&self.tls),
+                s(&self.path),
+                n(&self.alter_id),
+                s(&self.cipher),
+                s(&self.flow),
+                s(&self.password)
             ),
             ProxyType::Ss => format!(
                 "{}|{}",
@@ -1679,6 +1692,16 @@ mod tests {
             backslash_password_node.fingerprint(),
             "密码中的反斜杠必须参与转义"
         );
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_tuic_password() {
+        let mut a = Proxy::new("TUIC".into(), ProxyType::Tuic, "h".into(), 443);
+        a.uuid = Some("uuid".into());
+        a.password = Some("password-a".into());
+        let mut b = a.clone();
+        b.password = Some("password-b".into());
+        assert_ne!(a.fingerprint(), b.fingerprint());
     }
 
     #[test]

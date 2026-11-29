@@ -35,6 +35,11 @@ Tauri v2 桌面壳。
 - 新增全局设置字段需同步以下 7 处，漏改会 E0063：`AppState` 字段、 `run_server`
   读取与初始化、`AppState` 构造、`SettingsReq`/`SettingsResp`、
   `apply_settings`、`build_settings_resp`、测试模块里的 `AppState` 字面量。
+- **同一机器只允许一个 SubHub 实例**：进程级文件锁在清理孤儿引擎之前取得；
+  跑隔离 E2E 或真实订阅副本前先停止桌面端，否则测试服务会直接退出。
+- **E2E 必须三重隔离**：`SUBHUB_TEST_ALLOW=1` + 本机 `SUBHUB_TEST_BASE` +
+  服务端 `SUBHUB_TEST_MODE=1` 空库；脚本会拒绝非空库。远程管理另需
+  `SUBHUB_ADMIN_TOKEN`，本机回环免登录，公开 `/sub` 始终匿名。
 
 ## 技术栈与目录
 

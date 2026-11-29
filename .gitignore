@@ -4,6 +4,8 @@
 # Runtime data (SQLite db, logs)
 /data
 *.db
+*.db-wal
+*.db-shm
 
 # Stray Windows device file occasionally created at repo root
 nul

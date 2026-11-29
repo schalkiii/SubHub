@@ -844,43 +844,66 @@ fn parse_v2ray_json(s: &str) -> Result<Vec<Proxy>, serde_json::Error> {
     };
     let mut out = Vec::new();
     for ob in arr {
-        if let Some(p) = v2ray_outbound(ob) {
-            out.push(p);
-        }
+        out.extend(v2ray_outbound(ob));
     }
     Ok(out)
 }
 
-/// 单个 v2ray/Xray outbound → Proxy。无法表示的协议返回 `None`
+/// 展开单个 v2ray/Xray outbound 的全部目标与用户组合。无法表示的协议返回空列表
 /// （hysteria / wireguard / tun / freedom 等不属于节点）。
-fn v2ray_outbound(ob: &serde_json::Value) -> Option<Proxy> {
-    let proto = ob.get("protocol").and_then(|x| x.as_str())?;
-    let stream = ob.get("streamSettings");
+fn v2ray_outbound(ob: &serde_json::Value) -> Vec<Proxy> {
+    let Some(proto) = ob.get("protocol").and_then(|value| value.as_str()) else {
+        return Vec::new();
+    };
     let tag = ob
         .get("tag")
-        .and_then(|x| x.as_str())
+        .and_then(|value| value.as_str())
         .unwrap_or(proto)
         .to_string();
+    let Some(settings) = ob.get("settings") else {
+        return Vec::new();
+    };
+    let targets = settings
+        .get("vnext")
+        .and_then(|value| value.as_array())
+        .or_else(|| settings.get("servers").and_then(|value| value.as_array()))
+        .cloned()
+        .unwrap_or_default();
+    let mut combinations = Vec::new();
+    for target in targets {
+        let users = target
+            .get("users")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .filter(|users| !users.is_empty())
+            .unwrap_or_else(|| vec![target.clone()]);
+        for user in users {
+            combinations.push((target.clone(), user));
+        }
+    }
+    let multiple = combinations.len() > 1;
+    combinations
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (target, user))| {
+            let name = if multiple {
+                format!("{tag} #{}", index + 1)
+            } else {
+                tag.clone()
+            };
+            v2ray_proxy(ob, name, &target, &user)
+        })
+        .collect()
+}
 
-    // vmess / vless 走 `settings.vnext[]`，trojan / shadowsocks 走 `settings.servers[]`。
-    let target = ob
-        .get("settings")
-        .and_then(|st| st.get("vnext"))
-        .and_then(|x| x.as_array())
-        .and_then(|a| a.first().cloned())
-        .or_else(|| {
-            ob.get("settings")
-                .and_then(|st| st.get("servers"))
-                .and_then(|x| x.as_array())
-                .and_then(|a| a.first().cloned())
-        })?;
-    // vless/vmess 的真实凭据在 users[0]，trojan/ss 直接在 servers[0]。
-    let user = target
-        .get("users")
-        .and_then(|u| u.as_array())
-        .and_then(|a| a.first().cloned())
-        .unwrap_or_else(|| target.clone());
-
+fn v2ray_proxy(
+    ob: &serde_json::Value,
+    tag: String,
+    target: &serde_json::Value,
+    user: &serde_json::Value,
+) -> Option<Proxy> {
+    let proto = ob.get("protocol").and_then(|value| value.as_str())?;
+    let stream = ob.get("streamSettings");
     let server = target
         .get("address")
         .and_then(|x| x.as_str())
@@ -2233,6 +2256,36 @@ mod tests {
             (ProxyType::Ss, Some("spw"), Some("aes-256-gcm"))
         );
         assert_eq!(ss.tls, Some(false), "security 为空不得判成 TLS");
+    }
+
+    #[test]
+    fn v2ray_json_expands_all_targets_and_users() {
+        let value = serde_json::json!({
+            "outbounds": [{
+                "tag": "multi",
+                "protocol": "vless",
+                "settings": { "vnext": [
+                    { "address": "a.example", "port": 443,
+                      "users": [{ "id": "u1" }, { "id": "u2" }] },
+                    { "address": "b.example", "port": 8443,
+                      "users": [{ "id": "u1" }, { "id": "u2" }] }
+                ] }
+            }]
+        });
+        let nodes = parse_subscription(&value.to_string());
+        assert_eq!(nodes.len(), 4);
+        let identities: std::collections::HashSet<_> = nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.server.as_str(),
+                    node.port,
+                    node.uuid.as_deref().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(identities.len(), 4);
+        assert!(nodes.iter().all(|node| node.name.starts_with("multi")));
     }
 
     #[test]

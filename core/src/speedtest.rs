@@ -51,10 +51,9 @@ fn tcp_ping_cached(
 
 /// 真正拨号一次：（可缓存的）解析 + connect + 吞吐估算。
 fn probe(host: &str, port: u16, timeout: Duration, cache: Option<&RunCache>) -> ProbeOutcome {
-    let addr = resolve(host, port, timeout, cache)?;
+    let addresses = resolve_addresses(host, port, timeout, cache)?;
     let start = Instant::now();
-    let mut stream =
-        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("conn: {e}"))?;
+    let mut stream = connect_first_available(&addresses, timeout)?;
     let latency = start.elapsed();
     // Engine-free throughput estimate: measure how fast we can push data to the
     // node's socket. This is a raw TCP throughput proxy (NOT true proxy download
@@ -69,6 +68,8 @@ fn probe(host: &str, port: u16, timeout: Duration, cache: Option<&RunCache>) -> 
 /// 单个端点一次探测的结果：连接延迟 + 可选吞吐估计，或失败原因。
 type ProbeOutcome = Result<(Duration, Option<f64>), String>;
 type EndpointSlot = Arc<OnceLock<ProbeOutcome>>;
+type DnsOutcome = Result<Vec<IpAddr>, String>;
+type DnsSlot = Arc<OnceLock<DnsOutcome>>;
 
 /// 一轮 [`tcp_ping_all`] 内的共享缓存：域名解析结果 + TCP 端点探测结果。
 ///
@@ -81,24 +82,27 @@ type EndpointSlot = Arc<OnceLock<ProbeOutcome>>;
 /// 某个端点，这对一次测速的语义没有影响。
 #[derive(Default)]
 struct RunCache {
-    dns: Mutex<HashMap<String, Result<IpAddr, String>>>,
+    dns: Mutex<HashMap<String, DnsSlot>>,
     endpoints: Mutex<HashMap<(String, u16), EndpointSlot>>,
 }
 
 impl RunCache {
-    fn dns_get(&self, host: &str) -> Option<Result<IpAddr, String>> {
+    #[cfg(test)]
+    fn dns_get(&self, host: &str) -> Option<DnsOutcome> {
         self.dns
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|error| error.into_inner())
             .get(host)
-            .cloned()
+            .and_then(|slot| slot.get().cloned())
     }
 
-    fn dns_put(&self, host: &str, res: &Result<IpAddr, String>) {
+    fn dns_slot(&self, host: &str) -> DnsSlot {
         self.dns
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(host.to_string(), res.clone());
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(host.to_string())
+            .or_insert_with(|| Arc::new(OnceLock::new()))
+            .clone()
     }
 
     fn endpoint_slot(&self, key: (String, u16)) -> EndpointSlot {
@@ -117,45 +121,82 @@ impl RunCache {
 ///   （只有端口/路径不同），解析失败的主机更糟——否则每个节点都要重新等满 DNS 预算；
 /// - 解析本身有超时上限：`connect_timeout` **不覆盖**域名解析，卡死的解析器
 ///   （死主机、认证门户、断网）会挂住整轮测速，UI 永远等不到结果。
+#[cfg(test)]
 fn resolve(
     host: &str,
     port: u16,
     timeout: Duration,
     cache: Option<&RunCache>,
 ) -> Result<SocketAddr, String> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    if let Some(hit) = cache.and_then(|c| c.dns_get(host)) {
-        return hit.map(|ip| SocketAddr::new(ip, port));
-    }
-    let out = resolve_uncached(host, port, timeout);
-    if let Some(c) = cache {
-        let dns_result = out
-            .as_ref()
-            .map(|addr| addr.ip())
-            .map_err(|error| error.clone());
-        c.dns_put(host, &dns_result);
-    }
-    out
+    let addresses = resolve_addresses(host, port, timeout, cache)?;
+    addresses
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no address resolved".to_string())
 }
 
-fn resolve_uncached(host: &str, port: u16, timeout: Duration) -> Result<SocketAddr, String> {
+fn resolve_addresses(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cache: Option<&RunCache>,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let Some(cache) = cache else {
+        return resolve_uncached(host, port, timeout);
+    };
+    let slot = cache.dns_slot(host);
+    let addresses = slot
+        .get_or_init(|| {
+            resolve_uncached(host, port, timeout)
+                .map(|addresses| addresses.into_iter().map(|address| address.ip()).collect())
+        })
+        .clone()?;
+    Ok(addresses
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect())
+}
+
+fn resolve_uncached(host: &str, port: u16, timeout: Duration) -> Result<Vec<SocketAddr>, String> {
     let dns_budget = Duration::from_millis(2000).min(timeout);
-    let (tx, rx) = mpsc::channel::<Result<SocketAddr, String>>();
+    let (tx, rx) = mpsc::channel::<Result<Vec<SocketAddr>, String>>();
     let host_owned = host.to_string();
     let _dns = thread::spawn(move || {
         let res = (host_owned.as_str(), port)
             .to_socket_addrs()
-            .map_err(|e| format!("dns: {e}"))
-            .and_then(|mut it| it.next().ok_or_else(|| "no address resolved".to_string()));
+            .map_err(|error| format!("dns: {error}"))
+            .and_then(|addresses| {
+                let mut seen = std::collections::HashSet::new();
+                let addresses: Vec<_> = addresses
+                    .filter(|address| seen.insert(address.ip()))
+                    .collect();
+                (!addresses.is_empty())
+                    .then_some(addresses)
+                    .ok_or_else(|| "no address resolved".to_string())
+            });
         let _ = tx.send(res);
     });
     match rx.recv_timeout(dns_budget) {
-        Ok(Ok(a)) => Ok(a),
-        Ok(Err(e)) => Err(e),
+        Ok(result) => result,
         Err(_) => Err("dns timeout".to_string()),
     }
+}
+
+fn connect_first_available(
+    addresses: &[SocketAddr],
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let mut last_error = "no address resolved".to_string();
+    for address in addresses {
+        match TcpStream::connect_timeout(address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = format!("conn: {error}"),
+        }
+    }
+    Err(last_error)
 }
 
 /// Estimate raw TCP throughput to an already-connected peer by pushing data
@@ -252,9 +293,10 @@ pub fn tcp_ping_all(
                     };
                     let p = &proxies[i];
                     let r = test_one(p, timeout, Some(cache));
+                    let mut keep_running = true;
                     if let Some(cb) = on_progress {
                         let done_n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                        if !cb(TestProgress {
+                        keep_running = cb(TestProgress {
                             done: done_n,
                             total: proxies.len(),
                             name: r.name.clone(),
@@ -263,12 +305,13 @@ pub fn tcp_ping_all(
                             latency_ms: r.tcp_latency_ms,
                             bandwidth_bps: r.download_speed_bps,
                             server: p.server.clone(),
-                        }) {
-                            cancelled.store(true, Ordering::Relaxed);
-                            break;
-                        }
+                        });
                     }
                     let _ = tx.send(r);
+                    if !keep_running {
+                        cancelled.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
             });
         }
@@ -398,6 +441,12 @@ mod tests {
             "取消仍测完了全部 {} 个节点",
             proxies.len()
         );
+        assert!(!out.is_empty(), "已完成的在途结果必须返回");
+        assert_eq!(
+            out.len(),
+            CANCEL_CALLS.load(Ordering::SeqCst),
+            "每个已开始节点都应有且仅有一条进度和结果"
+        );
     }
 
     #[test]
@@ -408,6 +457,15 @@ mod tests {
         assert_eq!(a.port(), 8388);
         let b = resolve("::1", 1, Duration::from_millis(500), None).unwrap();
         assert!(b.ip().is_loopback());
+    }
+
+    #[test]
+    fn connect_tries_the_next_address_after_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reachable = listener.local_addr().unwrap();
+        let addresses = [SocketAddr::from(([127, 0, 0, 1], 9)), reachable];
+        let stream = connect_first_available(&addresses, Duration::from_millis(100));
+        assert!(stream.is_ok(), "首地址失败后应尝试次地址");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use axum::{
-    extract::{DefaultBodyLimit, OriginalUri},
+    extract::{ConnectInfo, DefaultBodyLimit, OriginalUri, Request, State},
     http::{header, HeaderValue, StatusCode},
+    middleware,
     response::{sse::Sse, IntoResponse, Response},
     routing::{delete, get, patch, post},
     Router,
@@ -14,9 +15,9 @@ use std::convert::Infallible;
 
 use std::net::SocketAddr;
 
+use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
-
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use subhub_core::{ops::*, speedtest::SpeedTestResult, Proxy, Subscription, Transform};
 
@@ -53,6 +54,77 @@ impl<T> LockExt<T> for Mutex<T> {
             poisoned.into_inner()
         })
     }
+}
+
+static INSTANCE_LOCK: OnceLock<File> = OnceLock::new();
+
+fn acquire_instance_lock() -> bool {
+    let path = std::env::temp_dir().join("subhub-instance.lock");
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("[subhub] 无法创建单实例锁: {error}");
+            return false;
+        }
+    };
+    if file.try_lock().is_err() {
+        eprintln!("[subhub] 已有 SubHub 实例正在运行");
+        return false;
+    }
+    INSTANCE_LOCK.set(file).is_ok()
+}
+
+fn admin_token_matches(provided: &str, expected: &str) -> bool {
+    let provided = provided.as_bytes();
+    let expected = expected.as_bytes();
+    if provided.len() != expected.len() {
+        return false;
+    }
+    provided
+        .iter()
+        .zip(expected)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0
+}
+
+async fn admin_auth(
+    State(token): State<Option<String>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: middleware::Next,
+) -> Response {
+    let path = request.uri().path();
+    if peer.ip().is_loopback() || path == "/api/health" || !path.starts_with("/api/") {
+        return next.run(request).await;
+    }
+    let Some(expected) = token.filter(|token| !token.trim().is_empty()) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "远程管理未启用：请在本机设置 SUBHUB_ADMIN_TOKEN",
+        )
+            .into_response();
+    };
+    let authorized = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|provided| admin_token_matches(provided, &expected));
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+            "远程管理需要有效令牌",
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 // ---- subscription traffic usage ----
@@ -110,17 +182,9 @@ pub type Store = Arc<Mutex<Vec<Subscription>>>;
 
 /// Blocking entry point for embedding the server (e.g. inside the Tauri app).
 /// Spins up a tokio runtime and serves until the process exits.
-pub fn run_blocking() {
-    // Reap engine processes orphaned by a previous crash / force-kill before
-    // starting a fresh server. Without this, stale mihomo children accumulate
-    // across restarts and clog the same ports / network stack the new instance
-    // needs — which on a machine also running Clash Verge causes its network
-    // to glitch during speed tests.
-    crate::engine::cleanup_stale_engine_processes();
-
+pub fn run_blocking() -> bool {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-
-    rt.block_on(run_server());
+    rt.block_on(run_server())
 }
 
 #[derive(Clone)]
@@ -1789,7 +1853,18 @@ async fn static_handler(OriginalUri(uri): OriginalUri) -> Response {
 /// Standalone entry: serves the API + static WebUI on http://127.0.0.1:3005.
 /// The Tauri app calls this from a background thread so the same UI is
 /// available both inside the native window and from any browser.
-pub async fn run_server() {
+pub async fn run_server() -> bool {
+    if !acquire_instance_lock() {
+        return false;
+    }
+    // Reap orphaned engines only after this process owns the instance lock;
+    // a second instance must never kill the first instance's active probes.
+    crate::engine::cleanup_stale_engine_processes();
+    let admin_token = std::env::var("SUBHUB_ADMIN_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty());
+
     // Durable store: open SQLite (default data/subhub.db, override with
 
     // SUBHUB_DB). When it can't be opened we transparently fall back to an
@@ -2131,6 +2206,7 @@ pub async fn run_server() {
     }
 
     let app = Router::new()
+        .layer(middleware::from_fn_with_state(admin_token, admin_auth))
         // Bound request bodies (default axum has no limit). A paste/import of a
         // gigantic subscription list would otherwise be buffered into memory
         // unchecked — an easy local DoS. 8 MiB is far more than any real
@@ -2199,6 +2275,7 @@ pub async fn run_server() {
     };
 
     axum::serve(listener, app).await.unwrap();
+    true
 }
 
 #[cfg(test)]
@@ -2242,6 +2319,83 @@ mod tests {
         // 真实公网/域名不应被判为回环
         assert!(!super::is_loopback_server("1.2.3.4"));
         assert!(!super::is_loopback_server("example.com"));
+    }
+
+    #[tokio::test]
+    async fn remote_admin_requires_token_but_public_routes_stay_open() {
+        use axum::{body::Body, routing::get, Router};
+        use std::net::SocketAddr;
+        use tower::util::ServiceExt;
+        let app = Router::new()
+            .route("/api/private", get(|| async { "ok" }))
+            .route("/api/health", get(|| async { "ok" }))
+            .route("/sub", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                Some("secret".to_string()),
+                super::admin_auth,
+            ));
+        let remote = axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 4000)));
+        let request = |path: &str, token: Option<&str>| {
+            let mut builder = axum::http::Request::builder().uri(path).extension(remote);
+            if let Some(token) = token {
+                builder =
+                    builder.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        let denied = app
+            .clone()
+            .oneshot(request("/api/private", None))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let wrong = app
+            .clone()
+            .oneshot(request("/api/private", Some("wrong")))
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let allowed = app
+            .clone()
+            .oneshot(request("/api/private", Some("secret")))
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), axum::http::StatusCode::OK);
+        for path in ["/api/health", "/sub"] {
+            let public = app.clone().oneshot(request(path, None)).await.unwrap();
+            assert_eq!(public.status(), axum::http::StatusCode::OK);
+        }
+        let local = axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let local_request = axum::http::Request::builder()
+            .uri("/api/private")
+            .extension(local)
+            .body(Body::empty())
+            .unwrap();
+        let local = app.oneshot(local_request).await.unwrap();
+        assert_eq!(local.status(), axum::http::StatusCode::OK);
+
+        let disabled = Router::new()
+            .route("/api/private", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                None::<String>,
+                super::admin_auth,
+            ));
+        let disabled = disabled
+            .oneshot(request("/api/private", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            disabled.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn admin_token_comparison_rejects_wrong_values() {
+        assert!(super::admin_token_matches("secret", "secret"));
+        assert!(!super::admin_token_matches("secreu", "secret"));
+        assert!(!super::admin_token_matches("", "secret"));
+        assert!(!super::admin_token_matches("secret-long", "secret"));
     }
 
     #[test]

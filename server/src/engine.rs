@@ -56,13 +56,33 @@ enum EngineKind {
     SingBox,
 }
 
-fn engine_kind(bin: &str) -> EngineKind {
-    let name = bin.to_ascii_lowercase();
-    if name.contains("sing-box") || name.contains("singbox") {
+fn parse_engine_type(value: &str) -> Result<EngineKind, String> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "mihomo" | "clash" => Ok(EngineKind::Mihomo),
+        "sing-box" | "singbox" => Ok(EngineKind::SingBox),
+        _ => Err(format!("未知 SUBHUB_ENGINE_TYPE: {value}")),
+    }
+}
+
+fn engine_kind(bin: &str) -> Result<EngineKind, String> {
+    if let Ok(value) = std::env::var("SUBHUB_ENGINE_TYPE") {
+        return parse_engine_type(&value);
+    }
+    let name = std::path::Path::new(bin)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    Ok(if name.contains("sing-box") || name.contains("singbox") {
         EngineKind::SingBox
     } else {
         EngineKind::Mihomo
-    }
+    })
+}
+
+pub(crate) fn engine_is_runnable(bin: &str) -> bool {
+    std::path::Path::new(bin).is_file()
 }
 
 fn engine_args(kind: EngineKind, config_path: &Path) -> Vec<&OsStr> {
@@ -206,7 +226,13 @@ where
     let ports = alloc_ports(1)?;
     let port = ports.0[0];
 
-    let kind = engine_kind(bin);
+    let kind = match engine_kind(bin) {
+        Ok(kind) => kind,
+        Err(error) => {
+            eprintln!("[engine] {error}");
+            return None;
+        }
+    };
     let cfg = build_engine_config(p, port, kind);
     if cfg.is_empty() {
         return None;
@@ -798,7 +824,8 @@ fn replace_node_name(body: &str, new_name: &str) -> String {
 pub async fn probe_all(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     // 测速主路径（只测 HTTP 延迟）走单实例：一个 engine 进程测完整批节点。
     // 带宽 / 出口地区 / 解锁需要经指定节点发自定义请求，仍用每节点一进程。
-    if is_http_only(task.plan) && engine_kind(task.bin) == EngineKind::Mihomo {
+    if is_http_only(task.plan) && engine_kind(task.bin).is_ok_and(|kind| kind == EngineKind::Mihomo)
+    {
         return probe_all_shared(task).await;
     }
     // 先解构：tokio::spawn 要求 future 为 'static，不能在任务内借用 task 的引用字段。
@@ -1372,14 +1399,31 @@ mod tests {
     }
 
     #[test]
+    fn engine_is_runnable_requires_an_existing_file() {
+        assert!(super::engine_is_runnable(
+            &std::env::current_exe().unwrap().to_string_lossy()
+        ));
+        assert!(!super::engine_is_runnable("missing-engine.exe"));
+    }
+
+    #[test]
     fn engine_kind_matches_binary_name() {
         assert_eq!(
-            super::engine_kind("sing-box.exe"),
+            super::engine_kind("sing-box.exe").unwrap(),
             super::EngineKind::SingBox
         );
         assert_eq!(
-            super::engine_kind("verge-mihomo.exe"),
+            super::engine_kind("verge-mihomo.exe").unwrap(),
             super::EngineKind::Mihomo
         );
+        assert_eq!(
+            super::engine_kind("C:/sing-box-tools/mihomo.exe").unwrap(),
+            super::EngineKind::Mihomo
+        );
+        assert_eq!(
+            super::parse_engine_type("sing-box").unwrap(),
+            super::EngineKind::SingBox
+        );
+        assert!(super::parse_engine_type("unknown").is_err());
     }
 }

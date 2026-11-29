@@ -269,13 +269,16 @@ impl Db {
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?),
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
                     ))
                 })
                 .map_err(|e| format!("读取订阅摘要失败: {e}"))?
             {
-                let (id, fp) = row.map_err(|e| format!("读取订阅摘要失败: {e}"))?;
-                prior.insert(id, fp);
+                let (id, len, hash) = row.map_err(|e| format!("读取订阅摘要失败: {e}"))?;
+                if let (Some(len), Some(hash)) = (len, hash) {
+                    prior.insert(id, (len, hash));
+                }
             }
             prior
         } else {
@@ -358,19 +361,17 @@ impl Db {
         rows.next().and_then(|r| r.ok())
     }
 
-    /// Persist a single key/value setting into the `meta` table. Best-effort;
-    /// silently no-ops when the DB is unavailable.
-    pub fn meta_set(&self, key: &str, value: &str) {
-        let conn = match self.connect() {
-            Some(c) => c,
-
-            None => return,
-        };
-
-        let _ = conn.execute(
+    /// Persist a single key/value setting into the `meta` table.
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<(), String> {
+        let conn = self
+            .connect()
+            .ok_or_else(|| "无法打开数据库连接".to_string())?;
+        conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
             params![key, value],
-        );
+        )
+        .map_err(|error| format!("写入设置 {key} 失败: {error}"))?;
+        Ok(())
     }
 }
 
@@ -427,6 +428,40 @@ mod tests {
     }
 
     #[test]
+    fn meta_set_reports_write_failure() {
+        let (db, path) = temp_db();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "CREATE TRIGGER fail_meta BEFORE INSERT ON meta \
+                 BEGIN SELECT RAISE(ABORT, 'forced'); END",
+                [],
+            )
+            .unwrap();
+        assert!(db.meta_set("key", "value").is_err());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn save_rows_rewrites_legacy_null_summaries() {
+        let (db, path) = temp_db();
+        let mut sub = Subscription::new("legacy".into(), "pasted".into(), vec![]);
+        db.save_all(std::slice::from_ref(&sub));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("UPDATE subscriptions SET len=NULL, hash=NULL", [])
+                .unwrap();
+        }
+        sub.name = "updated".into();
+        let rows = vec![(sub.id.clone(), serde_json::to_string(&sub).unwrap())];
+        db.save_rows(&rows).expect("旧摘要应按需重写");
+        let loaded = db.load_all();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "updated");
+        cleanup(&path);
+    }
+
+    #[test]
     fn save_rows_rolls_back_all_changes_on_write_failure() {
         let (db, path) = temp_db();
         let a = Subscription::new("A".into(), "https://a.example/sub".into(), vec![]);
@@ -461,7 +496,7 @@ mod tests {
     fn meta_get_set_round_trip() {
         let (db, path) = temp_db();
         assert_eq!(db.meta_get("k"), None);
-        db.meta_set("k", "v");
+        db.meta_set("k", "v").unwrap();
         assert_eq!(db.meta_get("k"), Some("v".into()));
         cleanup(&path);
     }

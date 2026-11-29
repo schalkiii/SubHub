@@ -470,6 +470,9 @@ fn v2ray_stream(p: &Proxy) -> serde_json::Value {
         if let Some(alpn) = &p.alpn {
             tls["alpn"] = json!(alpn);
         }
+        if let Some(fingerprint) = &p.fingerprint {
+            tls["fingerprint"] = json!(fingerprint);
+        }
         s["tlsSettings"] = tls;
     } else {
         s["security"] = json!("none");
@@ -828,6 +831,18 @@ fn surge_safe(s: &str) -> String {
         .collect()
 }
 
+fn surge_value(s: &str) -> String {
+    if s.chars().any(|c| c.is_control()) {
+        return surge_safe(s);
+    }
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    if s.contains([',', '=', '"', '\\', ' ', '\t']) {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
+    }
+}
+
 /// Surge's `[Proxy]` type keywords are a closed set (Surge manual → Policies
 /// Overview): `ss` / `vmess` / `trojan` / `tuic` / `hysteria2` / `anytls` /
 /// `socks5` / `https` / `http`. There is **no `vless`** keyword and no
@@ -839,6 +854,25 @@ fn surge_safe(s: &str) -> String {
 /// `httpupgrade` have no `[Proxy]` equivalent, and degrading such a node to a
 /// plain TCP line yields a proxy that always fails the handshake.
 fn surge_supported(p: &Proxy) -> bool {
+    let user = p
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.get("user"))
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    if [
+        p.password.as_deref(),
+        p.uuid.as_deref(),
+        p.obfs_password.as_deref(),
+        Some(user),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| value.chars().any(char::is_control))
+    {
+        eprintln!("[export] Surge 节点「{}」的凭据含控制字符，已跳过", p.name);
+        return false;
+    }
     match p.type_ {
         ProxyType::Ss => match ss_plugin(p) {
             Some((name, _)) => {
@@ -965,8 +999,8 @@ fn surge_positional_auth(p: &Proxy) -> String {
         return String::new();
     }
     match &p.password {
-        Some(pw) => format!(", {}, {}", surge_safe(user), surge_safe(pw)),
-        None => format!(", {}", surge_safe(user)),
+        Some(pw) => format!(", {}, {}", surge_value(user), surge_value(pw)),
+        None => format!(", {}", surge_value(user)),
     }
 }
 
@@ -985,7 +1019,7 @@ pub fn to_surge(proxies: &[Proxy]) -> String {
                     p.server,
                     p.port,
                     ss_method(p),
-                    p.password.clone().unwrap_or_default()
+                    surge_value(&p.password.clone().unwrap_or_default())
                 );
                 // `surge_supported` already rejected the non-obfs plugins.
                 if let Some((_, opts)) = ss_plugin(p) {
@@ -1006,7 +1040,7 @@ pub fn to_surge(proxies: &[Proxy]) -> String {
                     name,
                     p.server,
                     p.port,
-                    p.password.clone().unwrap_or_default()
+                    surge_value(&p.password.clone().unwrap_or_default())
                 );
                 push_surge_tls(&mut s, p);
                 push_surge_ws(&mut s, p);
@@ -1018,7 +1052,7 @@ pub fn to_surge(proxies: &[Proxy]) -> String {
                     name,
                     p.server,
                     p.port,
-                    p.uuid.clone().unwrap_or_default()
+                    surge_value(&p.uuid.clone().unwrap_or_default())
                 );
                 if let Some(cipher) = &p.cipher {
                     s.push_str(&format!(", encrypt-method={}", surge_safe(cipher)));
@@ -1036,7 +1070,7 @@ pub fn to_surge(proxies: &[Proxy]) -> String {
                     name,
                     p.server,
                     p.port,
-                    p.password.clone().unwrap_or_default()
+                    surge_value(&p.password.clone().unwrap_or_default())
                 );
                 // Surge has no `obfs=` key: the type is implied by the
                 // password key. Bandwidth is a plain number (no ` Mbps`) and
@@ -1049,7 +1083,7 @@ pub fn to_surge(proxies: &[Proxy]) -> String {
                     };
                     s.push_str(&format!(
                         ", {key}={}",
-                        p.obfs_password.clone().unwrap_or_default()
+                        surge_value(&p.obfs_password.clone().unwrap_or_default())
                     ));
                 }
                 if let Some(down) = p.down_mbps {
@@ -1068,8 +1102,8 @@ pub fn to_surge(proxies: &[Proxy]) -> String {
                     name,
                     p.server,
                     p.port,
-                    p.uuid.clone().unwrap_or_default(),
-                    p.password.clone().unwrap_or_default()
+                    surge_value(&p.uuid.clone().unwrap_or_default()),
+                    surge_value(&p.password.clone().unwrap_or_default())
                 );
                 push_surge_tls(&mut line, p);
                 line
@@ -1080,7 +1114,7 @@ pub fn to_surge(proxies: &[Proxy]) -> String {
                     name,
                     p.server,
                     p.port,
-                    p.password.clone().unwrap_or_default()
+                    surge_value(&p.password.clone().unwrap_or_default())
                 );
                 push_surge_tls(&mut s, p);
                 s
@@ -1577,6 +1611,19 @@ mod tests {
     }
 
     #[test]
+    fn surge_quotes_credentials_and_rejects_control_characters() {
+        let mut node = mk(ProxyType::Trojan, "tr.example.com", 443);
+        node.password = Some("a,b=\"c\\d".into());
+        let output = super::to_surge(std::slice::from_ref(&node));
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(output.contains("password=\"a,b=\\\"c\\\\d\""), "{output}");
+
+        node.password = Some("safe\ninjected = trojan, bad".into());
+        let output = super::to_surge(std::slice::from_ref(&node));
+        assert!(!output.contains("injected"), "{output}");
+    }
+
+    #[test]
     fn surge_exports_hysteria2_tuic_anytls_socks_and_http() {
         let mut hy = mk(ProxyType::Hysteria2, "hy.example.com", 8443);
         hy.password = Some("pw".into());
@@ -1765,6 +1812,20 @@ mod tests {
         let sb = super::to_singbox_json(std::slice::from_ref(&p));
         let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
         assert_eq!(sv["outbounds"][0]["tls"]["alpn"][1], "http/1.1");
+    }
+
+    #[test]
+    fn ordinary_tls_v2ray_export_keeps_utls_fingerprint() {
+        let mut p = mk(ProxyType::Vless, "v.example.com", 443);
+        p.uuid = Some("u".into());
+        p.tls = Some(true);
+        p.fingerprint = Some("chrome".into());
+        let exported = super::to_v2ray_json(std::slice::from_ref(&p));
+        let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(
+            value[0]["streamSettings"]["tlsSettings"]["fingerprint"],
+            "chrome"
+        );
     }
 
     #[test]

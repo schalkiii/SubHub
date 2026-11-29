@@ -1,5 +1,40 @@
+const ADMIN_TOKEN_KEY = "subhub_admin_token";
+const readAdminToken = () => {
+  try {
+    return sessionStorage.getItem(ADMIN_TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+};
+const saveAdminToken = (token) => {
+  try {
+    if (token) sessionStorage.setItem(ADMIN_TOKEN_KEY, token);
+    else sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+  } catch {
+    // 浏览器禁用存储时仍可使用本次输入的令牌，不影响当前请求。
+  }
+};
+const withAdminAuth = (opts = {}) => {
+  const headers = new Headers(opts.headers || {});
+  const token = readAdminToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  return { ...opts, headers };
+};
+// 所有浏览器请求统一走这里；401 仅提示并重试一次，避免无限弹窗。
+const fetchWithAdminAuth = async (path, opts) => {
+  let res = await fetch(path, withAdminAuth(opts));
+  if (res.status !== 401) return res;
+  const entered = window.prompt("远程管理需要令牌，请输入：");
+  if (entered === null) throw new Error("已取消远程管理认证");
+  const token = entered.trim();
+  saveAdminToken(token);
+  if (!token) throw new Error("未输入远程管理令牌");
+  res = await fetch(path, withAdminAuth(opts));
+  return res;
+};
+
 const api = async (path, opts) => {
-  const res = await fetch(path, opts);
+  const res = await fetchWithAdminAuth(path, opts);
   if (!res.ok) {
     const body = await res.text();
     throw new Error(`HTTP ${res.status}: ${body}`);
@@ -672,6 +707,9 @@ async function loadSubs(targetId, withManage, compact) {
   if (withManage) {
     el.querySelectorAll(".sub-del").forEach((b) =>
       b.addEventListener("click", async () => {
+        const sub = list.find((item) => item.id === b.dataset.id);
+        const scope = sub ? `「${sub.name}」及其 ${sub.count} 个节点` : "该订阅";
+        if (!confirm(`确定永久删除 ${scope}？此操作不可撤销。`)) return;
         await del("/api/subscriptions/" + b.dataset.id);
         loadSubs(targetId, true);
         loadDashboard();
@@ -1116,7 +1154,9 @@ document.getElementById("btn-save-github").addEventListener("click", async () =>
   const token = (document.getElementById("github-token").value || "").trim();
   const el = document.getElementById("github-save-result");
   try {
-    const r = await postJson("/api/settings", { github_user: user, github_token: token });
+    const payload = { github_user: user };
+    if (token) payload.github_token = token;
+    const r = await postJson("/api/settings", payload);
     el.style.color = "";
     el.textContent = r.has_github_token ? "已保存 GitHub 凭据（token 已配置）" : "已保存：未配置 token";
     // 清空 token 输入框，避免明文驻留页面
@@ -1124,6 +1164,20 @@ document.getElementById("btn-save-github").addEventListener("click", async () =>
   } catch (err) {
     el.style.color = "var(--danger, #ef4444)";
     el.textContent = "保存失败：" + err.message;
+  }
+});
+
+document.getElementById("btn-clear-github-token").addEventListener("click", async () => {
+  if (!confirm("确定清除本机保存的 GitHub Token？")) return;
+  const el = document.getElementById("github-save-result");
+  try {
+    await postJson("/api/settings", { github_token: "" });
+    document.getElementById("github-token").value = "";
+    el.style.color = "";
+    el.textContent = "已清除 GitHub Token";
+  } catch (err) {
+    el.style.color = "var(--danger, #ef4444)";
+    el.textContent = "清除失败：" + err.message;
   }
 });
 
@@ -1377,7 +1431,7 @@ document.getElementById("nodes-table").addEventListener("click", async (e) => {
 
 // 读取 SSE 测速流并推进进度条，返回汇总 summary。「测速」「测速选中」共用。
 async function runSpeedtest(params, url = "/api/speedtest") {
-  const resp = await fetch(`${url}?${params.toString()}`);
+  const resp = await fetchWithAdminAuth(`${url}?${params.toString()}`);
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
@@ -1586,6 +1640,7 @@ document.getElementById("btn-unlock").addEventListener("click", async (e) => {
 
 document.getElementById("btn-cleanup").addEventListener("click", async (e) => {
   const btn = e.currentTarget;
+  if (!confirm("将永久删除所有已测且不可用的节点，未测节点会保留。确定继续？")) return;
   btn.disabled = true;
   showProgress("正在清理不可用节点…");
   try {
@@ -1746,7 +1801,12 @@ document.getElementById("btn-gist-upload").addEventListener("click", async () =>
   const btn = document.getElementById("btn-gist-upload");
   const resEl = document.getElementById("gist-result");
   const urlEl = document.getElementById("gist-url");
-  const { params } = buildSubParams();
+  const { params, unsupported } = buildSubParams();
+  if (unsupported) {
+    resEl.style.color = "var(--danger, #ef4444)";
+    resEl.textContent = "当前包含无法编码到订阅地址的排除/正则筛选，已拒绝上传；请先移除这些筛选或改用合并导出。";
+    return;
+  }
   // URLSearchParams → 服务端 GistUploadReq 期望的单值对象（每 key 取首值）。
   const body = {};
   for (const key of new Set(params.keys())) body[key] = params.get(key);
@@ -1908,6 +1968,7 @@ document.getElementById("btn-save-remove-sub").addEventListener("click", async (
 // 立即清理「连续 N 天无可用」的订阅
 document.getElementById("btn-prune-now").addEventListener("click", async () => {
   const el = document.getElementById("prune-result");
+  if (!confirm("将永久删除连续超过设定天数无可用节点的订阅，确定继续？")) return;
   el.textContent = "清理中…";
   try {
     const r = await postJson("/api/subscriptions/prune", {});
@@ -1923,7 +1984,7 @@ document.getElementById("btn-prune-now").addEventListener("click", async () => {
 document.getElementById("btn-export-config").addEventListener("click", async () => {
   const el = document.getElementById("config-result");
   try {
-    const r = await fetch("/api/settings/export");
+    const r = await fetchWithAdminAuth("/api/settings/export");
     if (!r.ok) throw new Error("HTTP " + r.status);
     const blob = await r.blob();
     const url = URL.createObjectURL(blob);

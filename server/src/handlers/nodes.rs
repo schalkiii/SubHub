@@ -31,7 +31,9 @@ pub(crate) async fn geo_detect(
         proxies = apply_mode(proxies, &mode);
     }
 
-    let countries: Vec<Option<String>> = if let Some(bin) = engine_bin_of(&state) {
+    let engine_bin = engine_bin_of(&state).filter(|bin| engine::engine_is_runnable(bin));
+    let ran_engine = engine_bin.is_some();
+    let countries: Vec<Option<String>> = if let Some(bin) = engine_bin {
         engine::detect_outbound_country(&proxies, &bin, timeout_ms, proxies.len()).await
     } else {
         vec![None; proxies.len()]
@@ -49,27 +51,29 @@ pub(crate) async fn geo_detect(
         .map(|(p, cc)| (p.fingerprint(), cc.clone()))
         .collect();
 
-    {
-        let mut guard = state.store.lock_ok();
+    if ran_engine {
+        {
+            let mut guard = state.store.lock_ok();
 
-        for sub in guard.iter_mut() {
-            for p in sub.proxies.iter_mut() {
-                if let Some(cc) = cc_by_fp.get(&p.fingerprint()) {
-                    // Always refresh: a probe run that returned `None` (no
+            for sub in guard.iter_mut() {
+                for p in sub.proxies.iter_mut() {
+                    if let Some(cc) = cc_by_fp.get(&p.fingerprint()) {
+                        // Always refresh: a probe run that returned `None` (no
 
-                    // country / detection failed) must clear the stale value
+                        // country / detection failed) must clear the stale value
 
-                    // rather than leaving last run's country behind.
+                        // rather than leaving last run's country behind.
 
-                    p.outbound_country = cc.clone();
+                        p.outbound_country = cc.clone();
 
-                    p.last_tested_at = Some(now);
+                        p.last_tested_at = Some(now);
+                    }
                 }
             }
         }
-    }
 
-    persist_all(&state);
+        persist_all(&state);
+    }
 
     Json(
         proxies

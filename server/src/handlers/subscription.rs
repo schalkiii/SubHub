@@ -15,8 +15,21 @@ use axum::{
     Json,
 };
 use subhub_core::{parse_subscription, Proxy, Subscription};
-pub(crate) async fn health() -> &'static str {
-    "ok"
+pub(crate) async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "test_mode": std::env::var("SUBHUB_TEST_MODE").as_deref() == Ok("1"),
+    }))
+}
+
+// 备份文件可由外部编辑，出口国家只接受两位 ASCII 字母；非法值不能进入展示层。
+fn normalize_outbound_country(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        Some(value.to_ascii_uppercase())
+    } else {
+        None
+    }
 }
 
 fn subscription_body_shape(text: &str) -> &'static str {
@@ -200,9 +213,14 @@ pub(crate) async fn add_subscriptions(
                 .iter()
                 .any(|s| s.health.last_error.is_none() && !s.proxies.is_empty())
         {
-            *state.default_fetch_proxy.lock_ok() = Some(p.clone());
-            if let Some(db) = state.db.as_ref() {
-                db.meta_set("default_fetch_proxy", p);
+            let _persist_guard = state.persist_lock.lock_ok();
+            let persisted = match state.db.as_ref() {
+                Some(db) => db.meta_set("default_fetch_proxy", p),
+                None => Ok(()),
+            };
+            match persisted {
+                Ok(()) => *state.default_fetch_proxy.lock_ok() = Some(p.clone()),
+                Err(error) => eprintln!("[db] 保存默认拉取代理失败: {error}"),
             }
         }
     }
@@ -396,7 +414,14 @@ pub(crate) async fn import_subscriptions(
                     .collect();
                 (matches.len() == 1).then(|| matches[0])
             };
-            let mut sub = Subscription::new(it.name.clone(), it.source.clone(), it.proxies.clone());
+            let mut proxies = it.proxies.clone();
+            for proxy in &mut proxies {
+                proxy.outbound_country = proxy
+                    .outbound_country
+                    .as_deref()
+                    .and_then(normalize_outbound_country);
+            }
+            let mut sub = Subscription::new(it.name.clone(), it.source.clone(), proxies);
             sub.fetch_proxy = it.fetch_proxy.clone();
             sub.health.enabled = it.health_enabled;
             sub.health.source_type = if is_remote {
@@ -815,6 +840,27 @@ pub(crate) async fn refresh_subscription(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_outbound_country_is_normalized_or_cleared() {
+        for (input, expected) in [
+            ("us", Some("US")),
+            (" hK ", Some("HK")),
+            ("JP", Some("JP")),
+            ("", None),
+            ("U", None),
+            ("USA", None),
+            ("U1", None),
+            ("ｕｓ", None),
+            ("<img src=x>", None),
+        ] {
+            assert_eq!(
+                normalize_outbound_country(input).as_deref(),
+                expected,
+                "unexpected country code for {input:?}"
+            );
+        }
+    }
 
     #[test]
     fn empty_subscription_warning_omits_body_and_credentials() {

@@ -24,7 +24,9 @@ fn main() {
     // Start the axum backend (API + WebUI host) in a background OS thread
     // with its own tokio runtime.
     std::thread::spawn(|| {
-        subhub_server::run_blocking();
+        if !subhub_server::run_blocking() {
+            std::process::exit(0);
+        }
     });
 
     // Wait for the server to actually be listening before showing the window,

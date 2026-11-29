@@ -3364,6 +3364,7 @@ dependencies = [
  "serde_json",
  "subhub-core",
  "tokio",
+ "tower",
 ]
 
 [[package]]

@@ -165,6 +165,13 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
 - **TUIC UDP 承载互斥**：`udp-over-stream` 开启时不再输出
   `udp-relay-mode`（clash）/
   `udp_relay_mode`（sing-box）—— 两者是同一件事的两种实现，同时给出时内核只会认其中一个。
+- **TUIC 身份**：密码与 UUID 都是连接凭据，均必须进入指纹；只靠 UUID 会把
+  同地址、不同密码的节点合并并串用测速结果。
+- **Xray 多目标展开**：`settings.vnext[]` / `settings.servers[]` 的每个目标都要
+  与 `users[]` 的每个用户组合；单个 outbound 可以导出多个节点，多项时名称前置
+  一个空格并追加 `#N` 区分。
+- **Surge 凭据**：含逗号、等号、引号或空格的值加双引号并转义反斜杠/引号；
+  含控制字符的凭据跳过整节点，避免换行注入额外代理行。
 
 ## 4. 已知未覆盖字段（明确记录，避免误以为“已支持全部”）
 
@@ -259,4 +266,21 @@ Gbps`
 - SQLite 启动读取失败：`db::tests::try_load_all_reports_schema_read_failure`；
   无法恢复的损坏记录：`db::tests::try_load_all_rejects_fully_corrupt_subscription`。
 - 引擎路径校验：`handlers::settings::tests::engine_bin_rejects_unc_and_directories`。
-- E2E 安全门禁：`docs/test_subhub.py`（缺少显式 opt-in 或本机地址时拒绝运行）。
+- E2E 安全门禁：`docs/test_subhub.py`（缺少显式 opt-in、本机地址、测试服务
+  标记或空库时拒绝运行）。
+
+第三轮解析、测量与安全回归：
+
+- Xray 多目标/多用户：`parse::tests::v2ray_json_expands_all_targets_and_users`。
+- TUIC 密码指纹：`model::tests::fingerprint_distinguishes_tuic_password`。
+- 普通 TLS uTLS：`export::tests::ordinary_tls_v2ray_export_keeps_utls_fingerprint`。
+- Surge 凭据转义：`export::tests::surge_quotes_credentials_and_rejects_control_characters`。
+- DNS 多地址回退：`speedtest::tests::connect_tries_the_next_address_after_failure`。
+- 取消在途结果：`speedtest::tests::tcp_ping_all_stops_when_progress_callback_says_no`。
+- 非有限带宽排序：`ops::tests::sort_speed_puts_non_finite_values_last_in_both_directions`。
+- 旧库空摘要：`db::tests::save_rows_rewrites_legacy_null_summaries`。
+- 设置写失败：`db::tests::meta_set_reports_write_failure`。
+- 引擎类型/可执行文件：`engine::tests::engine_kind_matches_binary_name` /
+  `engine_is_runnable_requires_an_existing_file`。
+- 远端管理鉴权：`tests::remote_admin_requires_token_but_public_routes_stay_open`。
+- 备份国家码：`handlers::subscription::tests::backup_outbound_country_is_normalized_or_cleared`。

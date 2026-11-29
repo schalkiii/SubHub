@@ -1,4 +1,6 @@
 #[tokio::main]
 async fn main() {
-    subhub_server::run_server().await;
+    if !subhub_server::run_server().await {
+        std::process::exit(0);
+    }
 }

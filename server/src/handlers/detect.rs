@@ -20,7 +20,9 @@ pub(crate) async fn unlock_detect(
         proxies = apply_mode(proxies, &mode);
     }
 
-    let unlocks: Vec<ProxyUnlock> = if let Some(bin) = engine_bin_of(&state) {
+    let engine_bin = engine_bin_of(&state).filter(|bin| engine::engine_is_runnable(bin));
+    let ran_engine = engine_bin.is_some();
+    let unlocks: Vec<ProxyUnlock> = if let Some(bin) = engine_bin {
         engine::detect_unlock(&proxies, &bin, timeout_ms, proxies.len()).await
     } else {
         vec![ProxyUnlock::default(); proxies.len()]
@@ -38,21 +40,23 @@ pub(crate) async fn unlock_detect(
         .map(|(p, u)| (p.fingerprint(), u.clone()))
         .collect();
 
-    {
-        let mut guard = state.store.lock_ok();
+    if ran_engine {
+        {
+            let mut guard = state.store.lock_ok();
 
-        for sub in guard.iter_mut() {
-            for p in sub.proxies.iter_mut() {
-                if let Some(u) = unlock_by_fp.get(&p.fingerprint()) {
-                    p.unlock = Some(u.clone());
+            for sub in guard.iter_mut() {
+                for p in sub.proxies.iter_mut() {
+                    if let Some(u) = unlock_by_fp.get(&p.fingerprint()) {
+                        p.unlock = Some(u.clone());
 
-                    p.last_tested_at = Some(now);
+                        p.last_tested_at = Some(now);
+                    }
                 }
             }
         }
-    }
 
-    persist_all(&state);
+        persist_all(&state);
+    }
 
     Json(
         proxies

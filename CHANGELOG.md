@@ -56,8 +56,21 @@
   复用；避免重复连接造成延迟不一致和无效超时开销。
 - 测试安全：历史夹具和竞品文档中的真实域名/UUID 改为合成值；端到端脚本默认
   拒绝运行，必须显式设置 `SUBHUB_TEST_ALLOW=1` 和本机隔离地址。
-- 文档安全：README 明确管理 API 无鉴权且默认监听全部网卡的风险，并给出
+- 文档安全：README 明确远程管理令牌、单实例边界和公开 `/sub` 合同，并给出
   仅本机监听配置。
+- 第三轮解析与身份：Xray 展开全部 `vnext/servers` 与用户组合；TUIC 密码纳入
+  指纹；普通 TLS 的 v2ray 导出保留 uTLS；Surge 凭据统一引用转义并拒绝控制字符。
+- 第三轮测量：DNS 按主机共享一次解析并缓存全部 IP，连接时逐个尝试；取消后
+  已开始节点仍返回结果和进度；NaN/Inf/缺失带宽在速度排序中稳定置底。
+- 第三轮服务端：旧库 `NULL` 摘要按需重写；设置写入串行且失败返回错误；引擎
+  类型只按文件名判断，并支持 `SUBHUB_ENGINE_TYPE` 显式覆盖；无引擎或路径失效时
+  不清空国家/解锁结果。
+- 第三轮启动与访问安全：标准库文件锁保证单实例，第二个实例不会清理首实例
+  引擎或覆盖数据库；远端管理 API 支持 `SUBHUB_ADMIN_TOKEN`，本机免登录，
+  `/sub` 与健康检查保持匿名。
+- 第三轮前端与测试：备份国家码规范化；GitHub token 留空保存不再清除，另设
+  显式清除；Gist 遇不支持过滤时拒绝上传；危险删除增加确认；E2E 增加测试
+  服务标记、空库预检和仅删除本轮数据；SQLite WAL/SHM 加入忽略规则。
 
 ### Tests
 
@@ -69,6 +82,9 @@
 - 第二轮新增 AnyTLS 往返、DNS 端口隔离、百分号编码密码、Trojan flow 指纹、
   未实测带宽、Surge TUIC、健康计数、畸形 ids、SSE 进度、SQLite 读失败和引擎路径
   校验回归用例；core/server 测试增至 194 个。
+- 第三轮新增 Xray 2×2 展开、TUIC 密码、普通 TLS uTLS、Surge 注入、DNS 多地址、
+  取消在途结果、非有限排序、旧库摘要、设置写失败、引擎类型、检测保留、远端
+  鉴权和国家码规范化回归；core/server 测试增至 206 个。
 
 ### Docs
 
@@ -76,6 +92,8 @@
   `outbounds` JSON 的支持边界。
 - 全局设置字段的 7 处同步清单移入 tracked `AGENTS.md`，本地记忆只保留指针。
 - 新增 `docs/AUDIT-REPORT-2026-11-29.md`，记录七维度审计、修复建议和验证结果。
+- 第三轮修正 README 的订阅摘要字段、SSE 事件类型、Xray 展开、远程管理令牌
+  和 E2E 测试模式说明；新增 `docs/AUDIT-REPORT-2026-11-30-R3.md`。
 
 ### Verification
 
@@ -106,6 +124,23 @@
   修复后的最终构建复测为 6/6，平均 852ms，进度 12/12。
 - 新增 `docs/AUDIT-REPORT-2026-11-29-R2.md`，记录七维度结论、18 项问题、
   修复范围和明确暂做的后续项。
+
+### Verification（第三轮）
+
+- `cargo test --locked -p subhub-core -p subhub-server`：206 个测试全部通过。
+- `cargo clippy --workspace --all-targets -- -D warnings`：零警告；Rust 格式、
+  Markdownlint、flake8、Python/JavaScript 语法检查通过。
+- 隔离 DB、端口 3006 的全量 E2E：`ALL CHECKS PASSED`；重复运行非空测试库时
+  在首次写入前拒绝，订阅数量不变。
+- 第二个服务进程在不同端口启动时立即退出，首个实例继续服务；远端鉴权由
+  axum 集成测试覆盖无令牌、错误令牌、正确令牌、本机与公开路由。
+- 无引擎时国家/解锁结果保留；XSS canary 导入后国家码被清空，节点渲染无脚本
+  执行；Gist 不支持筛选被 `buildSubParams()` 标记为 `unsupported=true`。
+- 内置浏览器面板未附着，点击类交互（token 保存、确认框取消）未做指针实测；
+  相关代码通过语法检查，API 与渲染回归通过。
+- `cargo build --release --locked -p subhub-app` 通过，从 `target/release`
+  重启桌面端后复测 jmssub：HTTP 成功 6/6，平均 714ms，SSE 进度 12/12；最终
+  E2E 后恢复桌面端再测为 6/6，平均 951ms，进度 12/12。
 
 ## [安全] 凭据外泄处置（2026-10-28）
 

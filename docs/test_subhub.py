@@ -26,9 +26,10 @@ NODE_PORT = parsed_base.port or 3005
 OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({})
 )  # bypass local proxy
+INITIAL_SUB_IDS = set()
 
 # 本测试会写入并删除订阅数据，只能连接显式指定的隔离实例：
-#   SUBHUB_DB=D:/tmp/sa_test2/subhub.db SUBHUB_PORT=3006 \
+#   SUBHUB_DB=D:/tmp/sa_test2/subhub.db SUBHUB_PORT=3006 SUBHUB_TEST_MODE=1 \
 #   ./target/release/subhub-server.exe
 #   SUBHUB_TEST_ALLOW=1 SUBHUB_TEST_BASE=http://127.0.0.1:3006 \
 #   python docs/test_subhub.py
@@ -122,8 +123,20 @@ URIS = (
 
 
 def main():
+    global INITIAL_SUB_IDS
     print("== health ==")
-    print(call("/api/health"))
+    health = call("/api/health")
+    print(health)
+    if not isinstance(health, dict) or health.get("test_mode") is not True:
+        raise SystemExit(
+            "Refusing to run: target server must set SUBHUB_TEST_MODE=1."
+        )
+    assert health.get("status") == "ok", health
+    INITIAL_SUB_IDS = {sub["id"] for sub in call("/api/subscriptions")}
+    if INITIAL_SUB_IDS:
+        raise SystemExit(
+            "Refusing to run: test server already contains subscriptions."
+        )
 
     print("== add clash subscription ==")
     r = call("/api/subscriptions", {"urls": []})  # empty to ensure clean-ish
@@ -174,6 +187,9 @@ def main():
         )
         assert "status" in s and "last_checked_at" in s and "healthy" in s
         assert "source_type" in s and "avg_latency_ms" in s
+        assert "count" in s and "unknown" in s and "health_pct" in s
+        assert "best_latency_ms" in s and "last_updated_at" in s
+        assert "last_error" in s
 
     broken = [s for s in subs if s["source"] == "http://127.0.0.1:9/subs"]
     assert broken, "broken subscription not recorded"
@@ -865,8 +881,11 @@ proxies:
     assert "removed" in r and "status" in r
 
     print("== delete a subscription ==")
-    before = len(call("/api/subscriptions"))
-    target = call("/api/subscriptions")[0]["id"]
+    before_ids = {sub["id"] for sub in call("/api/subscriptions")}
+    before = len(before_ids)
+    created_ids = before_ids - INITIAL_SUB_IDS
+    assert created_ids, "no subscription was created by this test run"
+    target = sorted(created_ids)[0]
     call(f"/api/subscriptions/{target}", method="DELETE")
     after = len(call("/api/subscriptions"))
     print(f"  subs {before} -> {after}")
