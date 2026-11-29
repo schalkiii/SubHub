@@ -208,6 +208,12 @@ P22–P28（解析保真、引擎健壮性、数据一致性、隐私脱敏、�
 >   —— 默认拉取代理（「设置」页也可配，二者取其一），用于预填「拉取代理」并作为添加订阅时的兜底。
 > - `SUBHUB_BIND=127.0.0.1` —— 仅监听本机（默认
 >   `0.0.0.0`，允许局域网 / 公网其他设备访问 `/sub`）。
+>
+> **安全边界**：管理 API 与公开 `/sub` 共用监听地址，管理 API 没有登录鉴权。
+> 默认监听 `0.0.0.0` 时，能访问 3005 端口的人可能读取订阅、修改设置或执行测速；
+> `engine_bin` 还会运行本机程序。只在可信网络使用，不需要公开订阅时设置
+> `SUBHUB_BIND=127.0.0.1`。
+>
 > - `SUBHUB_WEBUI_DIR=/path/to/webui` —— 覆盖静态 WebUI 目录（默认依次尝试源码
 >   `webui/`、exe 同级目录；都没有时使用 exe 内嵌副本）。
 
@@ -371,7 +377,8 @@ Releases：<https://github.com/schalkiii/SubHub/releases>。`v0.2.0`
   时间戳，但没拿到延迟值的节点也会被纳入 / `failed` 只测
   `available==Some(false)`，复用自动刷新增量思路）、`ids`（可选，URL 编码的 JSON 数组字符串，形如
   `ids=["<fp1>","<fp2>"]`，**只测这些选中节点**，供节点页「测速选中」多选使用；用 JSON 数组而非分隔符拼接，避免
-  fingerprint 内逗号（常见于 vless+ws 的 path）被误切导致匹配不到）。事件：`progress`（每个节点完成
+  fingerprint 内逗号（常见于 vless+ws 的 path）被误切导致匹配不到）。省略 `ids`
+  测当前范围全部节点；传 `[]` 表示不选择节点，直接返回空汇总。事件：`progress`（每个节点完成
   **任一阶段** 发一条，含
   `done/total/name/available/latency_ms/tcp_latency_ms/http_latency_ms/server/phase`；`bandwidth_bps`
   字段仍保留，但仅为 TCP 吞吐估算或 `null`，前端不展示），`phase` 为
@@ -384,8 +391,9 @@ Releases：<https://github.com/schalkiii/SubHub/releases>。`v0.2.0`
   generate_204 实测成功时，节点的「可用」就以**引擎的真实代理级 HTTP 探测**为准（逐节点
   `h.is_some()`）——TCP 能连但协议层不通的节点会被正确判为不可用，不再出现「SubHub 绿、clash-verge 红」的假绿（例如
   `35.187.156.27:443` 这类 Google
-  443 端口，TCP 必可连但代理隧道不通的节点）；引擎未配置或未实际运行时才保留 TCP 结论；配置引擎后按逐节点引擎结论判定，不因整批 0
-  个成功而回退成 TCP 假绿。`latency_ms` 在 HTTP 实测后优先取 HTTP 延迟，否则取
+  443 端口，TCP 必可连但代理隧道不通的节点）；未配置引擎时才使用 TCP 结论；
+  配置引擎但未完成实测时节点置为未测，不保留旧绿，也不回退成 TCP 判绿。
+  `latency_ms` 在 HTTP 实测后优先取 HTTP 延迟，否则取
   TCP 延迟；仪表盘平均/最佳延迟和节点评分统一使用该值。
 - **POST**；路径：`/api/proxy-test`；说明：**代理可达性测试**（body:
   `{"proxy":"http://127.0.0.1:7890","url":"https://..."}`）：经该代理发 HTTP
@@ -564,7 +572,7 @@ JSON 与任意扁平 JSON 节点数组不是 v2rayN 标准分享链接订阅，�
   `unsupport proxy type: other`）以及缺少必填字段（如 vmess 缺 `uuid`、trojan 缺
   `password`）的节点；
 - **跳过已测但不可用**的节点（`available == Some(false)`），但**保留未测**（`available ==
-  None`）节点，避免误删还没来得及测速的节点。
+None`）节点，避免误删还没来得及测速的节点。
 
 服务端会在日志打印「导出时去除 N 个无效节点」，便于核对导出结果。这能避免把好节点之外的垃圾节点（尤其是
 `other` 类型的「伪节点」）导出到 mihomo / clash 后整份订阅被拒。
@@ -649,7 +657,7 @@ JSON 与任意扁平 JSON 节点数组不是 v2rayN 标准分享链接订阅，�
 - **`outbound_country`（出口地区，真实 geo-IP）**：配置 `SUBHUB_ENGINE_BIN` 后由
   `POST /api/geo-detect`
   经引擎逐节点跑 geo-IP 通道得到，是**真实出口位置**，比名称推断更准。WebUI 地区列取值顺序：`outbound_country ||
-  region || "OTHER"`。
+region || "OTHER"`。
 
 > 提示：仅装了引擎并跑过 `/api/geo-detect`，出口地区才会填充；否则地区列走
 > `region()` 名称推断。
@@ -905,11 +913,11 @@ Hetzner 分片（当前版本默认关闭带宽探测）—— 这些探测目�
 - CI：`.github/workflows/ci.yml`，在 push / PR 时运行
   `cargo test`、`cargo clippy -D warnings`、`cargo fmt --check`（仅 core +
   server，不含 Tauri 打包）。
-- 本地检查：`cargo fmt --all -- --check && cargo clippy --release -p subhub-core -p
-  subhub-server --all-targets -- -D warnings && cargo test -p subhub-core -p
-  subhub-server`。
+- 本地检查：`cargo fmt --all -- --check && cargo clippy --workspace --all-targets
+-- -D warnings && cargo test -p subhub-core -p subhub-server`。
 - 协议字段参考与映射：[`docs/protocol-reference-index.md`](docs/protocol-reference-index.md)。
-- 端到端脚本：`docs/test_subhub.py`（需以隔离 `SUBHUB_DB` 启动 server）。
+- 端到端脚本：`docs/test_subhub.py`。为避免误删真实订阅，脚本默认拒绝运行；
+  必须显式设置 `SUBHUB_TEST_ALLOW=1` 和本机隔离地址 `SUBHUB_TEST_BASE`。
 
 ## License
 

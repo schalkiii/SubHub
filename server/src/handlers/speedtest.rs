@@ -197,11 +197,26 @@ pub(crate) async fn gist_upload(
     }))
 }
 
+fn parse_selected_ids(
+    raw: Option<&str>,
+) -> Result<Option<std::collections::HashSet<String>>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let ids: Vec<String> = serde_json::from_str(raw).map_err(|_| "ids must be a JSON array")?;
+    Ok(Some(
+        ids.into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect(),
+    ))
+}
+
 pub(crate) async fn speedtest(
     State(state): State<AppState>,
 
     Query(req): Query<SpeedTestReq>,
-) -> Sse<impl stream::Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl stream::Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let timeout_ms = req.timeout_ms.unwrap_or(4000);
 
     let concurrency = req.concurrency.unwrap_or(20);
@@ -222,27 +237,20 @@ pub(crate) async fn speedtest(
     // 可选「选中节点」过滤（WebUI 的多选测速）：只保留列出的 fingerprint。
     // `ids` 是 URL 编码的 JSON 数组字符串，按 JSON 解析，避免 fingerprint 内
     // 逗号（常见于 vless+ws 的 path）被分隔符误切导致静默匹配不到。
-    let selected: std::collections::HashSet<String> = req
-        .ids
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-        .map(|v| {
-            v.into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let proxies = if selected.is_empty() {
-        proxies
-    } else {
+    let selected = match parse_selected_ids(req.ids.as_deref()) {
+        Ok(selected) => selected,
+        Err(error) => return Err((StatusCode::BAD_REQUEST, error.to_string())),
+    };
+    let proxies = if let Some(selected) = selected {
         proxies
             .into_iter()
-            .filter(|p| selected.contains(&p.fingerprint()))
+            .filter(|proxy| selected.contains(&proxy.fingerprint()))
             .collect()
+    } else {
+        proxies
     };
 
-    run_speedtest_sse(state, proxies, timeout_ms, concurrency, speedtest_guard).await
+    Ok(run_speedtest_sse(state, proxies, timeout_ms, concurrency, speedtest_guard).await)
 }
 
 /// Progress units for one SSE run: one per node for TCP, plus one per node for
@@ -250,6 +258,37 @@ pub(crate) async fn speedtest(
 /// counted because it is disabled (see `run_engine_passes`).
 pub(crate) fn sse_unit_total(node_count: usize, has_engine: bool) -> usize {
     node_count * if has_engine { 2 } else { 1 }
+}
+
+fn send_skipped_progress(
+    tx: &tokio::sync::mpsc::UnboundedSender<SpeedEvent>,
+    node_count: usize,
+    total: usize,
+    already_sent: usize,
+) -> usize {
+    let mut sent = 0usize;
+    for index in already_sent..node_count {
+        if tx
+            .send(SpeedEvent::Progress(ProgressView {
+                done: node_count + index + 1,
+                total,
+                name: "未探测节点".into(),
+                fingerprint: None,
+                available: None,
+                latency_ms: None,
+                tcp_latency_ms: None,
+                http_latency_ms: None,
+                bandwidth_bps: None,
+                server: String::new(),
+                phase: "skip".into(),
+            }))
+            .is_err()
+        {
+            break;
+        }
+        sent += 1;
+    }
+    sent
 }
 
 /// Shared SSE speedtest core: runs TCP ping (with live progress) then, when an
@@ -276,7 +315,8 @@ pub(crate) async fn run_speedtest_sse(
         // probing is deliberately disabled (see run_engine_passes), so counting
         // a third unit per node would leave the bar stuck at 2/3 forever.
         let node_count = proxies.len() as u64;
-        let has_engine = engine_bin_of(&state).is_some();
+        let engine_bin = engine_bin_of(&state);
+        let has_engine = engine_bin.is_some();
         let unit_total = sse_unit_total(node_count as usize, has_engine);
 
         // TCP phase with a live-progress callback (runs in worker threads).
@@ -301,7 +341,7 @@ pub(crate) async fn run_speedtest_sse(
                     total: unit_total,
                     name: p.name,
                     fingerprint: Some(p.fingerprint.clone()),
-                    available: p.available,
+                    available: Some(p.available),
                     latency_ms: p.latency_ms,
                     tcp_latency_ms: p.latency_ms,
                     http_latency_ms: None,
@@ -325,9 +365,9 @@ pub(crate) async fn run_speedtest_sse(
 
         // Engine phase (real HTTP latency) when an engine is set. Each node
         // fires a progress tick so the bar keeps advancing through this stage.
+        let http_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (http, bw) = {
             let tx_http = tx.clone();
-            let http_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let http_off = node_count as usize;
             let ut = unit_total;
             let cancelled_for_http = cancelled.clone();
@@ -350,7 +390,7 @@ pub(crate) async fn run_speedtest_sse(
                             total: ut,
                             name: prog.name,
                             fingerprint: Some(prog.fingerprint.clone()),
-                            available: http_ok,
+                            available: Some(http_ok),
                             latency_ms: http_lat,
                             tcp_latency_ms: None,
                             http_latency_ms: http_lat,
@@ -367,7 +407,7 @@ pub(crate) async fn run_speedtest_sse(
                 None
             };
             run_engine_passes(
-                &state,
+                engine_bin,
                 &proxies,
                 timeout_ms,
                 concurrency,
@@ -380,6 +420,11 @@ pub(crate) async fn run_speedtest_sse(
 
         if cancelled.load(Ordering::Relaxed) {
             return;
+        }
+
+        if has_engine {
+            let sent = http_counter.load(std::sync::atomic::Ordering::SeqCst) as usize;
+            send_skipped_progress(&tx, node_count as usize, unit_total, sent);
         }
 
         let removed = persist_results_with_mode(
@@ -524,7 +569,11 @@ fn gist_file_name(format: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::gist_file_name;
+    use super::parse_selected_ids;
+    use super::send_skipped_progress;
     use super::CancelOnDrop;
+    use super::ProgressView;
+    use super::SpeedEvent;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -534,6 +583,44 @@ mod tests {
         let guard = CancelOnDrop(cancelled.clone());
         drop(guard);
         assert!(cancelled.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn skipped_nodes_complete_progress() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(send_skipped_progress(&tx, 3, 6, 1), 2);
+        for expected_done in [5, 6] {
+            let event = rx.recv().await.unwrap();
+            let SpeedEvent::Progress(progress) = event else {
+                panic!("expected progress event");
+            };
+            let ProgressView {
+                done,
+                phase,
+                available,
+                ..
+            } = progress;
+            assert_eq!(done, expected_done);
+            assert_eq!(phase, "skip");
+            assert_eq!(available, None);
+        }
+    }
+
+    #[test]
+    fn invalid_ids_are_rejected() {
+        assert!(parse_selected_ids(Some("not-json")).is_err());
+        assert!(parse_selected_ids(Some(r#"{"id":"x"}"#)).is_err());
+        assert_eq!(parse_selected_ids(None).unwrap(), None);
+        assert_eq!(
+            parse_selected_ids(Some("[]")).unwrap(),
+            Some(std::collections::HashSet::new())
+        );
+        let selected = parse_selected_ids(Some(r#"[" a ", "", "b"]"#))
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains("a"));
+        assert!(selected.contains("b"));
     }
 
     #[test]

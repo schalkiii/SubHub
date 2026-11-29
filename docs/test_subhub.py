@@ -9,16 +9,29 @@ import urllib.request
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-BASE = os.environ.get("SUBHUB_TEST_BASE", "http://127.0.0.1:3005")
-NODE_PORT = urllib.parse.urlsplit(BASE).port or 3005
+if os.environ.get("SUBHUB_TEST_ALLOW") != "1":
+    raise SystemExit(
+        "Refusing to run: set SUBHUB_TEST_ALLOW=1 and SUBHUB_TEST_BASE "
+        "to an isolated local test server."
+    )
+BASE = os.environ.get("SUBHUB_TEST_BASE", "")
+parsed_base = urllib.parse.urlsplit(BASE)
+if parsed_base.scheme != "http" or parsed_base.hostname not in {
+    "127.0.0.1",
+    "localhost",
+    "::1",
+}:
+    raise SystemExit("SUBHUB_TEST_BASE must be a local HTTP test address.")
+NODE_PORT = parsed_base.port or 3005
 OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({})
 )  # bypass local proxy
 
-# 注意：本测试会写入订阅数据。建议用独立 DB 运行以免污染默认库：
+# 本测试会写入并删除订阅数据，只能连接显式指定的隔离实例：
 #   SUBHUB_DB=D:/tmp/sa_test2/subhub.db SUBHUB_PORT=3006 \
 #   ./target/release/subhub-server.exe
-#   SUBHUB_TEST_BASE=http://127.0.0.1:3006 python docs/test_subhub.py
+#   SUBHUB_TEST_ALLOW=1 SUBHUB_TEST_BASE=http://127.0.0.1:3006 \
+#   python docs/test_subhub.py
 # 导出相关断言依赖 export_filter：只有「可导出类型 + 未测或可用」的节点会出现在导出里，
 # 因此测试里用于「必须被导出」的节点都指向 BASE 对应的本机端口（可达 → available=True）。
 

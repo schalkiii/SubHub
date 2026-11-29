@@ -40,6 +40,24 @@
   transport；Trojan 强制 TLS；AnyTLS 按 sing-box 1.12+ 原生 outbound 导出。
 - sing-box 启动：显式使用 `run -c` 子命令，避免只打印帮助导致整批未实测。
 - 日志安全：订阅解析为 0 节点时不再打印正文，只记录 scheme、host、端口、字节数和格式特征，避免路径 token 或密码进入日志。
+- 第二轮解析与测量：sing-box AnyTLS 可正确往返；DNS 缓存按 `(host, port)`
+  隔离，避免同域名不同端口串用结果；URI userinfo 先拆冒号再百分号解码，密码中的
+  `%3A` 不再被误判为分隔符。
+- 节点身份与过滤：Trojan `flow`、反斜杠和 ALPN 列表边界纳入指纹；带宽下限只
+  使用真实实测值，不再让 TCP 上行估计冒充实测带宽；Surge TUIC 保留 SNI、
+  证书校验、uTLS 和 ALPN。
+- 服务端边界：畸形 `ids` 返回 400，不再静默变成全量测速；不可探测节点补发
+  `skip` 进度，保证 `done == total`；订阅响应读取时按块限长，避免无
+  Content-Length 的响应耗尽内存。
+- 服务端一致性：重复添加订阅合并后重算健康计数；`engine_bin` 拒绝 UNC、
+  目录、非 `.exe` 和无执行权限文件；SQLite 启动读取失败或存在无法恢复的
+  损坏记录时禁用持久化，避免空快照覆盖旧数据库。
+- 端点探测竞态：同一 `host:port` 的并发首次探测共享一次拨号结果，失败也
+  复用；避免重复连接造成延迟不一致和无效超时开销。
+- 测试安全：历史夹具和竞品文档中的真实域名/UUID 改为合成值；端到端脚本默认
+  拒绝运行，必须显式设置 `SUBHUB_TEST_ALLOW=1` 和本机隔离地址。
+- 文档安全：README 明确管理 API 无鉴权且默认监听全部网卡的风险，并给出
+  仅本机监听配置。
 
 ### Tests
 
@@ -48,6 +66,9 @@
   测速串行、HTTP 主延迟和健康计数回归用例。
 - 自动删除测试补充健康计数断言；本地监听测试改为无限 accept 且不 join，避免探测失败时永久挂起。
 - 端到端脚本支持 `SUBHUB_TEST_BASE`，不再固定占用 3005 端口。
+- 第二轮新增 AnyTLS 往返、DNS 端口隔离、百分号编码密码、Trojan flow 指纹、
+  未实测带宽、Surge TUIC、健康计数、畸形 ids、SSE 进度、SQLite 读失败和引擎路径
+  校验回归用例；core/server 测试增至 194 个。
 
 ### Docs
 
@@ -58,7 +79,7 @@
 
 ### Verification
 
-- `cargo test --locked -p subhub-core -p subhub-server`：182 个测试全部通过。
+- 第一轮 `cargo test --locked -p subhub-core -p subhub-server`：182 个测试全部通过。
 - `cargo fmt --all -- --check`：通过。
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告。
 - `cargo check --locked -p subhub-app`：通过。
@@ -69,6 +90,22 @@
 - 隔离 DB、端口 3006 的 `docs/test_subhub.py`：ALL CHECKS PASSED。
 - Python/JavaScript 语法检查通过；本轮涉及的全部 Markdown 文档通过
   markdownlint。
+
+### Verification（第二轮）
+
+- `cargo test --locked -p subhub-core -p subhub-server`：194 个测试全部通过。
+- `cargo clippy --workspace --all-targets -- -D warnings`：零警告；
+  `cargo fmt --all -- --check`、Markdownlint、flake8、Python/JavaScript
+  语法检查全部通过。
+- 隔离 DB、端口 3006 的全量 E2E：`ALL CHECKS PASSED`；无 opt-in 时脚本
+  按预期拒绝运行。
+- 真实订阅副本 + sing-box 1.14.3：jmssub 6/6 节点 HTTP 实测可用，平均
+  748ms，SSE 进度 12/12，畸形 `ids` 返回 400。
+- `cargo build --release --locked -p subhub-app` 通过；从 `target/release`
+  重启桌面端后复测 jmssub：HTTP 成功 6/6，平均 575ms，进度 12/12；端点竞态
+  修复后的最终构建复测为 6/6，平均 852ms，进度 12/12。
+- 新增 `docs/AUDIT-REPORT-2026-11-29-R2.md`，记录七维度结论、18 项问题、
+  修复范围和明确暂做的后续项。
 
 ## [安全] 凭据外泄处置（2026-10-28）
 
@@ -290,7 +327,7 @@
   HTTP(S)**：此前这些节点在 Surge 产物里静默消失。现在按官方键名输出 ——
   `hysteria2, ...`（含 password 字段、salamander-password / gecko-password、
   download-bandwidth）、`tuic, ...`（含 uuid、password、version=5）、`anytls,
-  ...`（含 password、sni、tls-fingerprint）、SOCKS5/HTTP 用位置参数
+...`（含 password、sni、tls-fingerprint）、SOCKS5/HTTP 用位置参数
   `socks5, host, port, user, pass`，TLS 场景分别为 `socks5-tls` /
   `https`（443 端口按 TLS，与 clash 导出同一规则）。
 - **Trojan 传输导出到全部格式**：clash 补 `network` + `ws-opts` / `grpc-opts` /
@@ -446,7 +483,7 @@
 - `cargo test -p subhub-core -p subhub-server`：**110 个测试全通过**（core 90 +
   server 20）。
 - `cargo clippy --release -p subhub-core -p subhub-server --all-targets -- -D
-  warnings`：0 警告。
+warnings`：0 警告。
 - 隔离 DB 端到端：`docs/test_subhub.py` ALL CHECKS
   PASSED；额外验证 Top-N 不选中死节点、备份健康字段往返、分享 URL 重复筛选提示与订阅列表错误态（浏览器）。
 
@@ -511,7 +548,7 @@
 - `cargo test -p subhub-core -p subhub-server`：**102 个测试全通过**（core 84 +
   server 18）。
 - `cargo clippy --release -p subhub-core -p subhub-server --all-targets -- -D
-  warnings`：0 警告。
+warnings`：0 警告。
 - 隔离 DB 启动 server 后运行 `docs/test_subhub.py` 端到端：ALL CHECKS PASSED。
 
 ## [P20] 自动清理无可用订阅 + 配置备份导出导入
@@ -674,7 +711,7 @@
   超时）并被写入时间戳，只是那一轮没产出延迟值——`persist_results`
   对每个经过的节点都会写
   `last_tested_at`，导致「有时间戳但无数据」与「已测得数据」被混为一谈。现改为以「确实没有延迟数据」为准（`tcp_latency_ms ==
-  None && http_latency_ms == None`），使 UI 上显示 "—
+None && http_latency_ms == None`），使 UI 上显示 "—
   —" 的节点必定被「仅未测过」纳入。手动勾选测试不受影响（手动路径不走该过滤）。新增回归测试
   `apply_mode_untested_catches_data_less_nodes`。
 
@@ -841,7 +878,7 @@
 - **进度条来回跳（三千多↔八千多）**：后端三阶段（TCP / HTTP / BW）`done`
   严格单调、分母 `total`
   恒定，不会回退；观感「来回跳」主要来自横幅里那个 CSS 无限左右滑动的「不确定进度条」动画（`@keyframes
-  prog`）。已改为测速时隐藏该动画条，仅保留确定性进度条；并额外让前端进度只增不减（记录「已见最大
+prog`）。已改为测速时隐藏该动画条，仅保留确定性进度条；并额外让前端进度只增不减（记录「已见最大
   `done`」与首次确定的 `total`）作为保险。
 
 ## [P13] 节点多选测速 + 上次测速列 + 可用性对齐 gstatic
@@ -849,7 +886,7 @@
 ### P13 · Added
 
 - **节点多选单独测速**：节点列表每行新增复选框（表头「全选本页」可一键勾选），勾选后点「测速选中」只测这些节点（`GET
-  /api/speedtest?ids=...`，`ids`
+/api/speedtest?ids=...`，`ids`
   为逗号分隔的 `fingerprint`），无需重测整份列表。
 - **列表「上次测速」列**：节点表新增一列显示每个节点上次测速的本地日期时间（取自
   `last_tested_at`），未测过的显示「—」，便于判断节点新鲜度。

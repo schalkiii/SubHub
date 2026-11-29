@@ -117,30 +117,25 @@ impl Db {
     }
 
     /// Load every persisted subscription (full serde round-trip).
-    pub fn load_all(&self) -> Vec<Subscription> {
-        let conn = match self.connect() {
-            Some(c) => c,
-
-            None => return Vec::new(),
-        };
+    pub fn try_load_all(&self) -> Result<Vec<Subscription>, String> {
+        let conn = self
+            .connect()
+            .ok_or_else(|| "无法打开数据库连接".to_string())?;
 
         // Stable insertion order: without ORDER BY SQLite may return rows in
         // any order, which would reshuffle the subscription list after restart.
-        let mut stmt = match conn.prepare("SELECT data FROM subscriptions ORDER BY rowid") {
-            Ok(s) => s,
+        let mut stmt = conn
+            .prepare("SELECT data FROM subscriptions ORDER BY rowid")
+            .map_err(|error| format!("读取订阅表失败: {error}"))?;
 
-            Err(_) => return Vec::new(),
-        };
-
-        let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
-            Ok(r) => r,
-
-            Err(_) => return Vec::new(),
-        };
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("读取订阅行失败: {error}"))?;
 
         let mut out = Vec::new();
 
-        for r in rows.flatten() {
+        for r in rows {
+            let r = r.map_err(|error| format!("读取订阅行失败: {error}"))?;
             match serde_json::from_str::<Subscription>(&r) {
                 Ok(sub) => out.push(sub),
 
@@ -151,7 +146,7 @@ impl Db {
                     eprintln!("[db] 订阅 JSON 解析失败，尝试按节点级容错恢复: {e}");
 
                     let Ok(val) = serde_json::from_str::<serde_json::Value>(&r) else {
-                        continue;
+                        return Err(format!("订阅 JSON 损坏且无法恢复: {e}"));
                     };
                     // 先把兜底要用的顶层字段和节点列表读出来（下面要移动 `val`）。
                     let meta = match &val {
@@ -171,7 +166,7 @@ impl Db {
                         _ => None,
                     };
                     let Some(((sub_id, sub_name, sub_source), arr)) = meta else {
-                        continue;
+                        return Err(format!("订阅缺少可恢复的顶层字段: {e}"));
                     };
 
                     let mut kept: Vec<Proxy> = Vec::new();
@@ -223,13 +218,18 @@ impl Db {
                             out.push(sub);
                         }
 
-                        Err(e2) => eprintln!("[db] 订阅无法恢复，已跳过: {e2}"),
+                        Err(e2) => return Err(format!("订阅无法恢复: {e2}")),
                     }
                 }
             }
         }
 
-        out
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub fn load_all(&self) -> Vec<Subscription> {
+        self.try_load_all().unwrap_or_default()
     }
 
     /// Snapshot the store **row by row**, rewriting only the subscriptions whose
@@ -399,6 +399,17 @@ mod tests {
     }
 
     #[test]
+    fn try_load_all_reports_schema_read_failure() {
+        let (db, path) = temp_db();
+        db.connect()
+            .unwrap()
+            .execute("DROP TABLE subscriptions", [])
+            .unwrap();
+        assert!(db.try_load_all().is_err());
+        cleanup(&path);
+    }
+
+    #[test]
     fn save_load_round_trip_preserves_nodes() {
         let (db, path) = temp_db();
         let mut sub = Subscription::new("A".into(), "https://a.example/sub".into(), vec![]);
@@ -456,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn load_all_skips_fully_corrupt_subscription() {
+    fn try_load_all_rejects_fully_corrupt_subscription() {
         let (db, path) = temp_db();
         // 用真实 Subscription 序列化得到合法 JSON，避免手写缺字段导致误判。
         let valid = serde_json::to_string(&Subscription::new(
@@ -478,10 +489,17 @@ mod tests {
             )
             .unwrap();
         }
-        let loaded = db.load_all();
-        // 损坏行被跳过，正常行保留（注意 load_all 解析 JSON 内的 name，而非 SQL 主键）
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].name, "ok");
+        assert!(
+            db.try_load_all().is_err(),
+            "无法恢复的损坏行必须阻止后续覆盖"
+        );
+        let raw: String = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT data FROM subscriptions WHERE id='bad'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(raw, "not valid json{");
         cleanup(&path);
     }
 

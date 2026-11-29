@@ -142,15 +142,15 @@ pub fn apply(proxies: &[Proxy], t: &Transform) -> Result<Vec<Proxy>, String> {
         .cloned()
         .collect();
 
-    // 1b) 数值质量阈值：按带宽下限 / 延迟上限过滤。未测速（无数据）的节点无法
-    // 判断是否超标，按「保留」处理，避免把还没测过的节点误删。
+    // 1b) 数值质量阈值：按带宽下限 / 延迟上限过滤。未测速或带宽未实测的节点
+    // 无法判断是否超标，按「保留」处理，避免把还没测过的节点误删。
     // `download_speed_bps` 与阈值同为**字节/秒**（字段名的 `_bps` 是历史遗留，
     // 见 model.rs 与 README）；非有限值（引擎返回的 NaN/Inf）按「无法判断」保留，
     // 否则 `NaN >= min` 恒为 false，一个坏数据会把节点静默删掉。
     if let Some(min_bw) = t.min_bandwidth_bps {
         let min = min_bw as f64;
         out.retain(|p| match p.download_speed_bps {
-            Some(b) if b.is_finite() => b >= min,
+            Some(b) if p.bandwidth_measured && b.is_finite() => b >= min,
             _ => true,
         });
     }
@@ -447,6 +447,7 @@ pub fn merge_subscriptions_by_source(
             // empty / stale) — same as subscription refresh.
             if sub.health.last_error.is_none() {
                 e.proxies = merged;
+                e.health.recompute(&e.proxies);
                 e.health.last_updated_at = sub.health.last_updated_at;
                 e.health.upload = sub.health.upload;
                 e.health.download = sub.health.download;
@@ -821,15 +822,18 @@ mod tests {
         fast.available = Some(true);
         fast.latency_ms = Some(50);
         fast.download_speed_bps = Some(50_000_000.0);
+        fast.bandwidth_measured = true;
         let mut slow = node("Slow", "10.0.0.2", 2);
         slow.available = Some(true);
         slow.latency_ms = Some(1500);
         slow.download_speed_bps = Some(40_000_000.0);
+        slow.bandwidth_measured = true;
         let mut weak = node("Weak", "10.0.0.3", 3);
         weak.available = Some(true);
         weak.latency_ms = Some(80);
         weak.download_speed_bps = Some(1_000_000.0); // 1 MB/s
-                                                     // 未测速：无延迟 / 带宽数据
+        weak.bandwidth_measured = true;
+        // 未测速：无延迟 / 带宽数据
         let untested = node("Untested", "10.0.0.4", 4);
 
         let t = Transform {
@@ -911,6 +915,28 @@ mod tests {
         );
         assert_eq!(fresh.len(), 1, "only the genuinely new node is re-tested");
         assert_eq!(fresh[0].name, "n2");
+    }
+
+    #[test]
+    fn merge_recomputes_health_when_only_removing_nodes() {
+        let mut store = vec![Subscription::new(
+            "A".into(),
+            "https://a.example/sub".into(),
+            vec![node("n1", "1.1.1.1", 1), node("n2", "2.2.2.2", 2)],
+        )];
+        let proxies = store[0].proxies.clone();
+        store[0].health.recompute(&proxies);
+        assert_eq!(store[0].health.node_count, 2);
+
+        let incoming = Subscription::new(
+            "A".into(),
+            "https://a.example/sub".into(),
+            vec![node("n1", "1.1.1.1", 1)],
+        );
+        let (_, _, fresh) = merge_subscriptions_by_source(&mut store, vec![incoming]);
+        assert!(fresh.is_empty(), "没有新增节点就不需要重测");
+        assert_eq!(store[0].proxies.len(), 1);
+        assert_eq!(store[0].health.node_count, 1);
     }
 
     #[test]
@@ -1124,6 +1150,7 @@ mod tests {
         let mut slow = node("Slow-node", "2.2.2.2", 2);
         slow.available = Some(true);
         slow.download_speed_bps = Some(1.0);
+        slow.bandwidth_measured = true;
         let out = apply(
             &[nan, slow],
             &Transform {
@@ -1138,6 +1165,24 @@ mod tests {
             vec!["NAN-node"],
             "坏数据应按「无法判断」保留: {names:?}"
         );
+    }
+
+    #[test]
+    fn unmeasured_bandwidth_does_not_satisfy_minimum() {
+        let mut tcp_estimate = node("TCP-estimate", "1.1.1.1", 1);
+        tcp_estimate.available = Some(true);
+        tcp_estimate.download_speed_bps = Some(1.0);
+        tcp_estimate.bandwidth_measured = false;
+
+        let out = apply(
+            std::slice::from_ref(&tcp_estimate),
+            &Transform {
+                min_bandwidth_bps: Some(1_000_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1, "未实测带宽应按无法判断保留");
     }
 
     #[test]

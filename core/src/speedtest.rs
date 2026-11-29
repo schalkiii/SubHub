@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,14 +41,12 @@ fn tcp_ping_cached(
     cache: Option<&RunCache>,
 ) -> ProbeOutcome {
     let key = (host.to_string(), port);
-    if let Some(hit) = cache.and_then(|c| c.endpoint(&key)) {
-        return hit;
-    }
-    let out = probe(host, port, timeout, cache);
-    if let Some(c) = cache {
-        c.remember_endpoint(key, &out);
-    }
-    out
+    let Some(cache) = cache else {
+        return probe(host, port, timeout, None);
+    };
+    let slot = cache.endpoint_slot(key);
+    slot.get_or_init(|| probe(host, port, timeout, Some(cache)))
+        .clone()
 }
 
 /// 真正拨号一次：（可缓存的）解析 + connect + 吞吐估算。
@@ -70,6 +68,7 @@ fn probe(host: &str, port: u16, timeout: Duration, cache: Option<&RunCache>) -> 
 
 /// 单个端点一次探测的结果：连接延迟 + 可选吞吐估计，或失败原因。
 type ProbeOutcome = Result<(Duration, Option<f64>), String>;
+type EndpointSlot = Arc<OnceLock<ProbeOutcome>>;
 
 /// 一轮 [`tcp_ping_all`] 内的共享缓存：域名解析结果 + TCP 端点探测结果。
 ///
@@ -82,12 +81,12 @@ type ProbeOutcome = Result<(Duration, Option<f64>), String>;
 /// 某个端点，这对一次测速的语义没有影响。
 #[derive(Default)]
 struct RunCache {
-    dns: Mutex<HashMap<String, Result<SocketAddr, String>>>,
-    endpoints: Mutex<HashMap<(String, u16), ProbeOutcome>>,
+    dns: Mutex<HashMap<String, Result<IpAddr, String>>>,
+    endpoints: Mutex<HashMap<(String, u16), EndpointSlot>>,
 }
 
 impl RunCache {
-    fn dns_get(&self, host: &str) -> Option<Result<SocketAddr, String>> {
+    fn dns_get(&self, host: &str) -> Option<Result<IpAddr, String>> {
         self.dns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -95,26 +94,20 @@ impl RunCache {
             .cloned()
     }
 
-    fn dns_put(&self, host: &str, res: &Result<SocketAddr, String>) {
+    fn dns_put(&self, host: &str, res: &Result<IpAddr, String>) {
         self.dns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(host.to_string(), res.clone());
     }
 
-    fn endpoint(&self, key: &(String, u16)) -> Option<ProbeOutcome> {
+    fn endpoint_slot(&self, key: (String, u16)) -> EndpointSlot {
         self.endpoints
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
-    }
-
-    fn remember_endpoint(&self, key: (String, u16), res: &Result<(Duration, Option<f64>), String>) {
-        self.endpoints
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, res.clone());
+            .entry(key)
+            .or_insert_with(|| Arc::new(OnceLock::new()))
+            .clone()
     }
 }
 
@@ -134,11 +127,15 @@ fn resolve(
         return Ok(SocketAddr::new(ip, port));
     }
     if let Some(hit) = cache.and_then(|c| c.dns_get(host)) {
-        return hit;
+        return hit.map(|ip| SocketAddr::new(ip, port));
     }
     let out = resolve_uncached(host, port, timeout);
     if let Some(c) = cache {
-        c.dns_put(host, &out);
+        let dns_result = out
+            .as_ref()
+            .map(|addr| addr.ip())
+            .map_err(|error| error.clone());
+        c.dns_put(host, &dns_result);
     }
     out
 }
@@ -443,6 +440,15 @@ mod tests {
             cache.dns_get("no-such-host.invalid").is_some(),
             "解析失败也应缓存，避免每个节点重等一遍"
         );
+    }
+
+    #[test]
+    fn dns_cache_separates_ports() {
+        let cache = RunCache::default();
+        let first = resolve("localhost", 1234, Duration::from_millis(2000), Some(&cache)).unwrap();
+        let second = resolve("localhost", 4321, Duration::from_millis(2000), Some(&cache)).unwrap();
+        assert_eq!(first.port(), 1234);
+        assert_eq!(second.port(), 4321);
     }
 
     #[test]

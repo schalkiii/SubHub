@@ -1007,6 +1007,9 @@ impl Proxy {
             if let Some(svc) = self.service_name.as_deref().filter(|s| !s.is_empty()) {
                 extra.push(format!("svc={}", esc(svc)));
             }
+            if let Some(flow) = self.flow.as_deref().filter(|flow| !flow.is_empty()) {
+                extra.push(format!("flow={}", esc(flow)));
+            }
         }
         if matches!(
             self.type_,
@@ -1676,6 +1679,16 @@ mod tests {
             backslash_password_node.fingerprint(),
             "密码中的反斜杠必须参与转义"
         );
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_trojan_flow() {
+        let mut base = Proxy::new("T".into(), ProxyType::Trojan, "h".into(), 443);
+        base.password = Some("pw".into());
+
+        let mut vision = base.clone();
+        vision.flow = Some("xtls-rprx-vision".into());
+        assert_ne!(base.fingerprint(), vision.fingerprint());
     }
 
     #[test]

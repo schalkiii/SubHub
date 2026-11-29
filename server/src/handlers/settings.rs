@@ -5,10 +5,46 @@ use crate::LockExt;
 use crate::*;
 use axum::{
     extract::State,
-    http::{header, HeaderValue},
+    http::{header, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
 };
+fn validate_engine_bin(value: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.starts_with(r"\\") || value.starts_with("//") {
+        return Err("engine_bin 必须是本地可执行文件，不能是 UNC 路径".into());
+    }
+    let canonical = std::fs::canonicalize(value)
+        .map_err(|_| "engine_bin 指向的文件不存在或不可访问".to_string())?;
+    if canonical.to_string_lossy().starts_with(r"\\?\UNC\") {
+        return Err("engine_bin 必须是本地可执行文件，不能是 UNC 路径".into());
+    }
+    let metadata =
+        std::fs::metadata(&canonical).map_err(|_| "engine_bin 指向的文件不可访问".to_string())?;
+    if !metadata.is_file() {
+        return Err("engine_bin 必须是普通文件".into());
+    }
+    #[cfg(windows)]
+    if !canonical
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+    {
+        return Err("Windows 上 engine_bin 必须是 .exe 文件".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err("engine_bin 文件必须具有可执行权限".into());
+        }
+    }
+    Ok(Some(canonical.to_string_lossy().to_string()))
+}
+
 /// Read global runtime settings.
 /// 构造当前全局设置的响应。供 GET /api/settings、配置导出等复用。
 pub(crate) fn build_settings_resp(state: &AppState) -> SettingsResp {
@@ -39,7 +75,12 @@ pub(crate) async fn get_settings(State(state): State<AppState>) -> Json<Settings
 }
 
 /// Patch global runtime settings (persisted to the SQLite `meta` table).
-pub(crate) fn apply_settings(state: &AppState, req: SettingsReq) -> SettingsResp {
+pub(crate) fn apply_settings(state: &AppState, req: SettingsReq) -> Result<SettingsResp, String> {
+    let validated_engine_bin = req
+        .engine_bin
+        .as_deref()
+        .map(validate_engine_bin)
+        .transpose()?;
     if let Some(v) = req.use_proxy {
         *state.use_proxy.lock_ok() = v;
         if let Some(db) = &state.db {
@@ -90,16 +131,10 @@ pub(crate) fn apply_settings(state: &AppState, req: SettingsReq) -> SettingsResp
     }
 
     // External engine binary: empty string clears it (engine disabled).
-    if let Some(b) = &req.engine_bin {
-        let val = b.trim();
-        let next = if val.is_empty() {
-            None
-        } else {
-            Some(val.to_string())
-        };
+    if let Some(next) = validated_engine_bin {
         *state.engine_bin.lock_ok() = next.clone();
         if let Some(db) = &state.db {
-            db.meta_set("engine_bin", if next.is_some() { val } else { "" });
+            db.meta_set("engine_bin", next.as_deref().unwrap_or_default());
         }
     }
 
@@ -173,15 +208,17 @@ pub(crate) fn apply_settings(state: &AppState, req: SettingsReq) -> SettingsResp
         }
     }
 
-    build_settings_resp(state)
+    Ok(build_settings_resp(state))
 }
 
 /// Patch global runtime settings (persisted to the SQLite `meta` table).
 pub(crate) async fn set_settings(
     State(state): State<AppState>,
     Json(req): Json<SettingsReq>,
-) -> Json<SettingsResp> {
-    Json(apply_settings(&state, req))
+) -> Result<Json<SettingsResp>, (StatusCode, String)> {
+    apply_settings(&state, req)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
 }
 
 /// GET /api/settings/export — 导出完整配置为 JSON 文件（供备份 / 迁移到另一台机器）。
@@ -210,6 +247,26 @@ pub(crate) async fn export_settings(State(state): State<AppState>) -> impl IntoR
 pub(crate) async fn import_settings(
     State(state): State<AppState>,
     Json(req): Json<SettingsReq>,
-) -> Json<SettingsResp> {
-    Json(apply_settings(&state, req))
+) -> Result<Json<SettingsResp>, (StatusCode, String)> {
+    apply_settings(&state, req)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_engine_bin;
+
+    #[test]
+    fn engine_bin_rejects_unc_and_directories() {
+        assert!(validate_engine_bin(r"\\server\share\engine.exe").is_err());
+        assert!(validate_engine_bin(&std::env::temp_dir().to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn engine_bin_accepts_current_executable() {
+        let executable = std::env::current_exe().unwrap();
+        let validated = validate_engine_bin(&executable.to_string_lossy()).unwrap();
+        assert!(validated.is_some());
+    }
 }

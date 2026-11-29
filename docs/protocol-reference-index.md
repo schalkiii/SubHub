@@ -50,7 +50,7 @@
 
 - **`alpn: Option<Vec<String>>`**；mihomo
   (clash-meta)：`alpn: [h2, http/1.1]`；sing-box：`tls.alpn:
-  [...]`；v2ray/xray：`tlsSettings.alpn: [...]`；备注：vmess
+[...]`；v2ray/xray：`tlsSettings.alpn: [...]`；备注：vmess
   / vless / trojan / hysteria2 / tuic 共用；REALITY 导出不写 ALPN（xray
   REALITY 不使用该字段）
 
@@ -90,7 +90,7 @@
 
 - **`reality`**；mihomo：`reality-opts`
   是否存在；sing-box：`tls.reality.enabled`；v2ray/xray：`streamSettings.security =
-  "reality"`
+"reality"`
 - **`reality_public_key`**；mihomo：`reality-opts.public-key`；sing-box：`tls.reality.public_key`；v2ray/xray：`realitySettings.publicKey`
 - **`reality_short_id`**；mihomo：`reality-opts.short-id`；sing-box：`tls.reality.short_id`；v2ray/xray：`realitySettings.shortId`
 - **`fingerprint`**；mihomo：`client-fingerprint`；sing-box：`tls.utls.fingerprint`；v2ray/xray：`realitySettings.fingerprint`
@@ -206,7 +206,7 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
   `hysteria2_up_down_alpn_parsed`；`export::tests::hysteria2_obfs_exported_to_clash_and_singbox`
   / `hysteria2_up_down_and_alpn_exported`
 - **带宽单位换算（Gbps/kbps）**；测试：`parse::tests::hysteria2_up_down_alpn_parsed`（`1
-  Gbps`
+Gbps`
   → 1000、`500 kbps` → 1）
 - **TUIC
   高级参数**；测试：`parse::tests::tuic_advanced_fields_parsed_from_uri_clash_and_singbox`；`export::tests::tuic_advanced_fields_exported`
@@ -243,3 +243,20 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
 - Trojan
   gRPC 指纹：`model::tests::fingerprint_distinguishes_trojan_grpc_service_name`。
 - ALPN 列表边界：`model::tests::fingerprint_distinguishes_alpn_list_boundaries`。
+
+第二轮解析、测量与导出回归：
+
+- sing-box AnyTLS 往返：`parse::tests::singbox_anytls_round_trips`。
+- URI userinfo 拆分顺序：`parse::tests::percent_encoded_colon_stays_in_proxy_password`。
+- DNS 缓存端点隔离：`speedtest::tests::dns_cache_separates_ports`。
+- Trojan flow 指纹：`model::tests::fingerprint_distinguishes_trojan_flow`。
+- 未实测带宽下限：`ops::tests::unmeasured_bandwidth_does_not_satisfy_minimum`。
+- Surge TUIC TLS 参数：`export::tests::surge_tuic_keeps_tls_options`。
+- 重复订阅合并后的健康计数：`ops::tests::merge_recomputes_health_when_only_removing_nodes`。
+- 畸形节点 ids：`handlers::speedtest::tests::invalid_ids_are_rejected`。
+- 跳过节点的 SSE 进度：`handlers::speedtest::tests::skipped_nodes_complete_progress`。
+- 并发端点单次探测：`speedtest::tests::tcp_ping_all_shares_the_endpoint_cache`。
+- SQLite 启动读取失败：`db::tests::try_load_all_reports_schema_read_failure`；
+  无法恢复的损坏记录：`db::tests::try_load_all_rejects_fully_corrupt_subscription`。
+- 引擎路径校验：`handlers::settings::tests::engine_bin_rejects_unc_and_directories`。
+- E2E 安全门禁：`docs/test_subhub.py`（缺少显式 opt-in 或本机地址时拒绝运行）。

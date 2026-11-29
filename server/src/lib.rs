@@ -437,7 +437,7 @@ struct ProgressView {
     /// 节点 fingerprint —— 前端据此定位表格行并就地 patch（实时更新）。
     #[serde(skip_serializing_if = "Option::is_none")]
     fingerprint: Option<String>,
-    available: bool,
+    available: Option<bool>,
     latency_ms: Option<u64>,
     /// TCP 延迟（TCP 阶段填入，供前端实时刷新 TCP 延迟列）。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -449,8 +449,7 @@ struct ProgressView {
     /// Node host, so the WebUI can flag loopback/localhost addresses (their
     /// bandwidth is local memory copy, not a real proxy speed).
     server: String,
-    /// Which stage produced this tick: "tcp" (TCP latency) or "http"
-    /// (engine HTTP latency). Lets the WebUI label the live row correctly.
+    /// "tcp"、"http" 或 "skip"；skip 只补齐进度，不修改节点行。
     phase: String,
 }
 
@@ -800,7 +799,7 @@ async fn fetch_subscription_text(
             redact_url(url)
         ));
     }
-    let resp = client
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -822,12 +821,16 @@ async fn fetch_subscription_text(
             ));
         }
     }
-    let bytes = resp
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("read body failed: {}", e.without_url()))?;
-    if bytes.len() as u64 > MAX_SUB_RESPONSE_BYTES {
-        return Err(format!("订阅响应过大 (超过 {}B)", MAX_SUB_RESPONSE_BYTES));
+        .map_err(|e| format!("read body failed: {}", e.without_url()))?
+    {
+        if bytes.len() as u64 + chunk.len() as u64 > MAX_SUB_RESPONSE_BYTES {
+            return Err(format!("订阅响应过大 (超过 {}B)", MAX_SUB_RESPONSE_BYTES));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     Ok((String::from_utf8_lossy(&bytes).into_owned(), userinfo))
 }
@@ -868,13 +871,13 @@ fn redact_url(url: &str) -> String {
 /// intentional —a proxy toggle should only affect *fetching* subscriptions,
 /// not measuring raw node quality.
 async fn run_speedtest_core(
-    state: &AppState,
-
     proxies: &[Proxy],
 
     timeout_ms: u64,
 
     concurrency: usize,
+
+    engine_bin: Option<String>,
 ) -> (
     Vec<SpeedTestResult>,
     Vec<Option<Option<u64>>>,
@@ -909,8 +912,16 @@ async fn run_speedtest_core(
     );
 
     let t_engine = std::time::Instant::now();
-    let (engine_http, engine_bw) =
-        run_engine_passes(state, proxies, timeout_ms, concurrency, None, None, None).await;
+    let (engine_http, engine_bw) = run_engine_passes(
+        engine_bin,
+        proxies,
+        timeout_ms,
+        concurrency,
+        None,
+        None,
+        None,
+    )
+    .await;
     eprintln!(
         "[speedtest][perf] engine 阶段: {:.1}s",
         t_engine.elapsed().as_secs_f64()
@@ -930,8 +941,10 @@ async fn run_and_persist_speedtest_locked(
     timeout_ms: u64,
     concurrency: usize,
 ) -> usize {
-    let engine_configured = engine_bin_of(state).is_some();
-    let (tcp, http, bandwidth) = run_speedtest_core(state, proxies, timeout_ms, concurrency).await;
+    let engine_bin = engine_bin_of(state);
+    let engine_configured = engine_bin.is_some();
+    let (tcp, http, bandwidth) =
+        run_speedtest_core(proxies, timeout_ms, concurrency, engine_bin).await;
     persist_results_with_mode(
         state,
         proxies,
@@ -946,7 +959,7 @@ async fn run_and_persist_speedtest_locked(
 /// 执行一轮 HTTP 实测；带宽下载当前关闭。返回值与 `proxies` 同序，
 /// 未配置引擎时外层 Option 全部为 None。
 async fn run_engine_passes(
-    state: &AppState,
+    engine_bin: Option<String>,
 
     proxies: &[Proxy],
 
@@ -960,8 +973,6 @@ async fn run_engine_passes(
 
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> (Vec<Option<Option<u64>>>, Vec<Option<Option<f64>>>) {
-    let engine_bin = engine_bin_of(state);
-
     // 每个节点只拉起**一个** engine 进程，在同一进程内先做存活延迟、再实测带宽。
     // 重构前两个 pass 各自为每个节点拉一个进程（共 2N 个），且并行执行会让同时
     // 存活的引擎进程翻倍（可达 8，与 MAX_ENGINE_PROCESSES=4 的硬上限声明不符）。
@@ -1785,9 +1796,17 @@ pub async fn run_server() {
 
     // in-memory store so the app still runs.
 
-    let db = db::Db::open(std::env::var("SUBHUB_DB").ok().map(PathBuf::from));
+    let mut db = db::Db::open(std::env::var("SUBHUB_DB").ok().map(PathBuf::from));
 
-    let mut initial = db.as_ref().map(|d| d.load_all()).unwrap_or_default();
+    let mut initial = match db.as_ref().map(|db| db.try_load_all()).transpose() {
+        Ok(Some(subscriptions)) => subscriptions,
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            eprintln!("[db] 启动读取失败，禁用持久化以保护原数据库: {error}");
+            db = None;
+            Vec::new()
+        }
+    };
 
     // Backfill the backup identity for entries persisted before `uid` existed.
     let mut uid_backfilled = false;

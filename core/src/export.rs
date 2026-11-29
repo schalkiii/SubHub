@@ -1063,14 +1063,16 @@ pub fn to_surge(proxies: &[Proxy]) -> String {
                 // back to the v4 token-only handshake and the node fails.
                 // Congestion control / udp-relay-mode have no Surge key and are
                 // left out.
-                format!(
+                let mut line = format!(
                     "{} = tuic, {}, {}, uuid={}, password={}, version=5",
                     name,
                     p.server,
                     p.port,
                     p.uuid.clone().unwrap_or_default(),
                     p.password.clone().unwrap_or_default()
-                )
+                );
+                push_surge_tls(&mut line, p);
+                line
             }
             ProxyType::AnyTls => {
                 let mut s = format!(
@@ -1634,6 +1636,23 @@ mod tests {
         hy.obfs = Some("gecko-ish".into());
         hy.obfs_password = Some("secret".into());
         assert!(super::to_surge(std::slice::from_ref(&hy)).is_empty());
+    }
+
+    #[test]
+    fn surge_tuic_keeps_tls_options() {
+        let mut tuic = mk(ProxyType::Tuic, "tuic.example", 443);
+        tuic.uuid = Some("u".into());
+        tuic.password = Some("pw".into());
+        tuic.sni = Some("tls.example".into());
+        tuic.skip_cert_verify = Some(true);
+        tuic.fingerprint = Some("chrome".into());
+        tuic.alpn = Some(vec!["h3".into()]);
+
+        let output = super::to_surge(std::slice::from_ref(&tuic));
+        assert!(output.contains("sni=tls.example"), "{output}");
+        assert!(output.contains("skip-cert-verify=true"), "{output}");
+        assert!(output.contains("tls-fingerprint=chrome"), "{output}");
+        assert!(output.contains("alpn=h3"), "{output}");
     }
 
     #[test]

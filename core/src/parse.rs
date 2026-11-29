@@ -641,6 +641,7 @@ fn parse_singbox_json(s: &str) -> Result<Vec<Proxy>, serde_json::Error> {
                 "tuic" => ProxyType::Tuic,
                 "socks" => ProxyType::Socks5,
                 "http" => ProxyType::Http,
+                "anytls" => ProxyType::AnyTls,
                 "wireguard" => ProxyType::Wireguard,
                 // 未知类型落到 `Other` 而不是丢弃：与 clash 分支口径一致，
                 // 由导出侧统一过滤，用户至少能在节点列表里看到它。
@@ -1064,6 +1065,7 @@ fn decode_percent(s: &str) -> String {
 
 struct Auth {
     userinfo: String,
+    raw_userinfo: String,
     host: String,
     port: u16,
     query: HashMap<String, String>,
@@ -1076,9 +1078,9 @@ fn split_authority(body: &str) -> Option<Auth> {
     };
     // userinfo 也可能是百分号编码的（密码含 `%40` / `%3A` 很常见）。不解码就会
     // 把字面 `%40` 当密码发出去 → 认证失败、整节点全灭。
-    let (userinfo, hostport) = match left.rsplit_once('@') {
-        Some((u, h)) => (decode_percent(u), h.to_string()),
-        None => (String::new(), left.to_string()),
+    let (userinfo, raw_userinfo, hostport) = match left.rsplit_once('@') {
+        Some((raw, h)) => (decode_percent(raw), raw.to_string(), h.to_string()),
+        None => (String::new(), String::new(), left.to_string()),
     };
     let (host, port) = if hostport.starts_with('[') {
         // ipv6 [::1]:port
@@ -1119,6 +1121,7 @@ fn split_authority(body: &str) -> Option<Auth> {
         .collect();
     Some(Auth {
         userinfo,
+        raw_userinfo,
         host,
         port,
         query,
@@ -1464,15 +1467,14 @@ fn parse_anytls(body: &str, name: Option<String>) -> Option<Proxy> {
 fn parse_socks(body: &str, name: Option<String>, t: ProxyType, tls: bool) -> Option<Proxy> {
     let a = split_authority(body)?;
     let mut p = Proxy::new(name.unwrap_or_else(|| a.host.clone()), t, a.host, a.port);
-    if !a.userinfo.is_empty() {
-        match a.userinfo.rsplit_once(':') {
-            Some((u, pass)) => {
-                p.extra = Some(serde_json::json!({ "user": u }));
-                p.password = Some(pass.to_string());
+    if !a.raw_userinfo.is_empty() {
+        match a.raw_userinfo.rsplit_once(':') {
+            Some((user, pass)) => {
+                p.extra = Some(serde_json::json!({ "user": decode_percent(user) }));
+                p.password = Some(decode_percent(pass));
             }
-            // `socks5://pass@host:1080`（只有一段 userinfo）：旧写法什么都不做，
-            // 结果导出成**无认证**节点。按 URI 惯例单段 userinfo 是口令。
-            None => p.password = Some(a.userinfo.clone()),
+            // `socks5://pass@host:1080`（只有一段 userinfo）：按 URI 惯例是口令。
+            None => p.password = Some(decode_percent(&a.raw_userinfo)),
         }
     }
     // `https://` 链接是 HTTPS 代理（HTTP over TLS）。此前 scheme 的 http/https
@@ -1658,9 +1660,9 @@ mod tests {
         // A very common shape (v2rayN / NekoBox / laodavip-style short links):
         // the subscription body is base64 of a plain URI list, NOT a clash
         // yaml. The old parser only unwrapped base64 when the decoded text
-        // contained `proxies:`, so these subs parsed to zero nodes. The real
-        // laodavip sub is base64-of-`vless://` lines; mirror that here.
-        let uri_list = "vless://e61f9468-4eac-43f2-99e4-ca057b3895de@free.us2.laodavip.com:443?mode=multi&security=reality&type=tcp#US2\r\nvless://e61f9468-4eac-43f2-99e4-ca057b3895de@free.us1.laodavip.com:443?type=tcp#US1\r\ntrojan://pass@hk.example.com:443?security=tls#HK\r\n";
+        // contained `proxies:`, so these subs parsed to zero nodes. Use a
+        // synthetic base64-of-`vless://` fixture to mirror that shape.
+        let uri_list = "vless://11111111-2222-3333-4444-555555555555@us2.example.com:443?mode=multi&security=reality&type=tcp#US2\r\nvless://11111111-2222-3333-4444-555555555555@us1.example.com:443?type=tcp#US1\r\ntrojan://pass@hk.example.com:443?security=tls#HK\r\n";
         let b64 = base64::engine::general_purpose::STANDARD.encode(uri_list);
         let out = parse_subscription(&b64);
         assert_eq!(out.len(), 3, "base64-wrapped URI list must yield its nodes");
@@ -1678,7 +1680,7 @@ mod tests {
         // STANDARD base64 is "////" (index 63 = '/'), then swap '+'/'/' for
         // '-'/'_'. The trailing non-UTF8 junk decodes to replacement chars on a
         // line with no `://` and is ignored, so the node count stays 2.
-        let mut bytes: Vec<u8> = b"vless://e61f9468-4eac-43f2-99e4-ca057b3895de@free.us2.laodavip.com:443?type=tcp#US2\r\ntrojan://pass@hk.example.com:443?security=tls#HK\r\n".to_vec();
+        let mut bytes: Vec<u8> = b"vless://11111111-2222-3333-4444-555555555555@us2.example.com:443?type=tcp#US2\r\ntrojan://pass@hk.example.com:443?security=tls#HK\r\n".to_vec();
         bytes.extend_from_slice(&[0xFF, 0xFF]);
         let std = base64::engine::general_purpose::STANDARD.encode(&bytes);
         assert!(
@@ -2061,6 +2063,28 @@ mod tests {
     }
 
     #[test]
+    fn singbox_anytls_round_trips() {
+        let mut proxy = Proxy::new(
+            "AnyTLS".into(),
+            ProxyType::AnyTls,
+            "anytls.example".into(),
+            443,
+        );
+        proxy.password = Some("fixture-password".into());
+        proxy.sni = Some("tls.example".into());
+        proxy.fingerprint = Some("chrome".into());
+
+        let exported = crate::export::to_singbox_json(std::slice::from_ref(&proxy));
+        let parsed = parse_subscription(&exported);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].type_, ProxyType::AnyTls);
+        assert_eq!(parsed[0].password.as_deref(), Some("fixture-password"));
+        assert_eq!(parsed[0].sni.as_deref(), Some("tls.example"));
+        assert_eq!(parsed[0].fingerprint.as_deref(), Some("chrome"));
+        assert_eq!(parsed[0].tls, Some(true));
+    }
+
+    #[test]
     fn singbox_http_outbound_round_trips() {
         let mut plain = Proxy::new("Plain".into(), ProxyType::Http, "http.example".into(), 8080);
         plain.extra = Some(serde_json::json!({ "user": "alice" }));
@@ -2305,6 +2329,26 @@ mod tests {
                 .and_then(|x| x.as_str()),
             Some("bob")
         );
+    }
+
+    #[test]
+    fn percent_encoded_colon_stays_in_proxy_password() {
+        for uri in [
+            "socks5://alice:p%3Ass@host.example:1080#S",
+            "http://alice:p%3Ass@host.example:8080#H",
+        ] {
+            let parsed = parse_subscription(uri);
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(
+                parsed[0]
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.get("user"))
+                    .and_then(serde_json::Value::as_str),
+                Some("alice")
+            );
+            assert_eq!(parsed[0].password.as_deref(), Some("p:ss"));
+        }
     }
 
     #[test]
