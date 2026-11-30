@@ -13,7 +13,7 @@ use futures::stream;
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
@@ -93,6 +93,35 @@ fn admin_token_matches(provided: &str, expected: &str) -> bool {
         == 0
 }
 
+fn authority_host(value: &str) -> Option<String> {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix('[') {
+        return rest.split_once(']').map(|(host, _)| host.to_string());
+    }
+    if value.parse::<IpAddr>().is_ok() {
+        return Some(value.to_string());
+    }
+    let (host, port) = value.rsplit_once(':')?;
+    if port.parse::<u16>().is_ok() && !host.is_empty() {
+        Some(host.to_string())
+    } else {
+        None
+    }
+}
+
+fn safe_api_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok()
+}
+
+fn same_origin_host(origin: &str, host: &str) -> bool {
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    authority
+        .and_then(authority_host)
+        .is_some_and(|origin_host| origin_host.eq_ignore_ascii_case(host))
+}
+
 async fn admin_auth(
     State(token): State<Option<String>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -100,7 +129,39 @@ async fn admin_auth(
     next: middleware::Next,
 ) -> Response {
     let path = request.uri().path();
-    if peer.ip().is_loopback() || path == "/api/health" || !path.starts_with("/api/") {
+    if path == "/api/health" || !path.starts_with("/api/") {
+        return next.run(request).await;
+    }
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(authority_host);
+    let Some(host) = host.filter(|host| safe_api_host(host)) else {
+        return (StatusCode::FORBIDDEN, "拒绝非本机 Host 的管理请求").into_response();
+    };
+    if request
+        .headers()
+        .get("x-subhub-request")
+        .and_then(|value| value.to_str().ok())
+        != Some("1")
+    {
+        return (StatusCode::FORBIDDEN, "管理请求缺少 X-SubHub-Request: 1").into_response();
+    }
+    if request
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("cross-site"))
+        || request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|origin| !same_origin_host(origin, &host))
+    {
+        return (StatusCode::FORBIDDEN, "拒绝跨站管理请求").into_response();
+    }
+    if peer.ip().is_loopback() {
         return next.run(request).await;
     }
     let Some(expected) = token.filter(|token| !token.trim().is_empty()) else {
@@ -798,16 +859,16 @@ fn now_ms() -> u64 {
 /// directly and never silently falls back to a system `HTTP(S)_PROXY` env var.
 /// This makes the global "use proxy" switch authoritative: off = truly direct.
 fn client_with_proxy(proxy: Option<&str>) -> Result<reqwest::Client, String> {
+    client_with_proxy_policy(proxy, reqwest::redirect::Policy::limited(5))
+}
+
+fn client_with_proxy_policy(
+    proxy: Option<&str>,
+    redirect: reqwest::redirect::Policy,
+) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
-
         .timeout(std::time::Duration::from_secs(20))
-
-        // Bound the redirect chain. Subscriptions sometimes 301 to HTTPS or a
-        // short URL, but an unbounded chain is a redirect-bomb DoS vector
-        // (a server that 302s to itself). We don't follow internal/metadata
-        // endpoints because this is a single-user local tool and the body is
-        // only ever parsed for proxies, never returned — still, keep it tight.
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(redirect)
 
         .user_agent(
 
@@ -1360,30 +1421,41 @@ fn persist_results_with_mode(
 /// Snapshot the whole in-memory store into the durable DB (if configured).
 /// No-op when persistence is disabled. Safe to call after any mutation so the
 /// user never loses subscriptions / speed-test results on restart.
-fn persist_all(state: &AppState) {
-    if let Some(db) = &state.db {
-        // 必须先拿持久化锁再取快照：否则旧快照可能在新快照写入后才落盘，
-        // 重启后恢复出已删除或已过期的数据。
-        let _persist_guard = state.persist_lock.lock_ok();
-        let rows: Vec<(String, String)> = {
-            let subs = state.store.lock_ok();
+fn persist_all(state: &AppState) -> Result<(), String> {
+    let Some(db) = &state.db else {
+        return Ok(());
+    };
+    // 必须先拿持久化锁再取快照：否则旧快照可能在新快照写入后才落盘，
+    // 重启后恢复出已删除或已过期的数据。
+    let _persist_guard = state.persist_lock.lock_ok();
+    let rows: Vec<(String, String)> = {
+        let subs = state.store.lock_ok();
 
-            subs.iter()
-                .filter_map(|s| match serde_json::to_string(s) {
-                    Ok(d) => Some((s.id.clone(), d)),
+        subs.iter()
+            .map(|sub| {
+                serde_json::to_string(sub)
+                    .map(|data| (sub.id.clone(), data))
+                    .map_err(|error| format!("序列化订阅 {} 失败: {error}", sub.id))
+            })
+            .collect::<Result<_, _>>()?
+    };
 
-                    Err(e) => {
-                        eprintln!("DB 持久化跳过一个订阅(序列化失败): {}: {e}", s.id);
-                        None
-                    }
-                })
-                .collect()
-        };
+    db.save_rows(&rows)
+}
 
-        if let Err(e) = db.save_rows(&rows) {
-            eprintln!("DB 持久化失败: {e}");
-        }
+fn persist_background(state: &AppState) {
+    if let Err(error) = persist_all(state) {
+        eprintln!("[db] 后台保存失败: {error}");
     }
+}
+
+fn persist_or_500(state: &AppState) -> Result<(), (StatusCode, String)> {
+    persist_all(state).map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("保存数据失败，请勿关闭程序并重试: {error}"),
+        )
+    })
 }
 
 /// Periodic node-health re-test (the "节点健康定时重测" scheduler). Unlike a
@@ -2142,12 +2214,14 @@ pub async fn run_server() -> bool {
                     }
 
                     if do_refresh_one(&st, &id).await.is_some() {
-                        persist_all(&st);
+                        persist_background(&st);
                     }
                 }
 
                 // 一轮刷新结束后，清理「连续 N 天无可用节点」的订阅（阈值 > 0 时生效）。
-                prune_dead_subscriptions(&st, now_ms());
+                if let Err(error) = prune_dead_subscriptions(&st, now_ms()) {
+                    eprintln!("[db] 后台清理后保存失败: {error}");
+                }
             }
         });
     }
@@ -2198,20 +2272,16 @@ pub async fn run_server() -> bool {
                 let concurrency = 20usize;
                 let timeout_ms = 4000u64;
                 run_health_check_core(&st, Arc::clone(&all), timeout_ms, concurrency).await;
-                persist_all(&st);
+                persist_background(&st);
                 // 定时清理「连续 N 天无可用节点」的订阅（阈值 > 0 时生效）。
-                prune_dead_subscriptions(&st, now_ms());
+                if let Err(error) = prune_dead_subscriptions(&st, now_ms()) {
+                    eprintln!("[db] 后台清理后保存失败: {error}");
+                }
             }
         });
     }
 
     let app = Router::new()
-        .layer(middleware::from_fn_with_state(admin_token, admin_auth))
-        // Bound request bodies (default axum has no limit). A paste/import of a
-        // gigantic subscription list would otherwise be buffered into memory
-        // unchecked — an easy local DoS. 8 MiB is far more than any real
-        // subscription needs.
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .route("/api/health", get(health))
         .route("/api/subscriptions", get(list_subscriptions))
         .route("/api/subscriptions", post(add_subscriptions))
@@ -2248,6 +2318,10 @@ pub async fn run_server() -> bool {
         // 静态资源：磁盘优先（开发热更新）→ 内嵌兜底（发行版自包含），
         // 响应统一带 `no-cache`，避免 webview 缓存旧 app.js/style.css。
         .fallback(static_handler)
+        // Axum 的 layer 只覆盖注册时已存在的路由，因此鉴权与请求体限制必须
+        // 放在全部路由之后，否则敏感 API 会完全没有中间件保护。
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(admin_token, admin_auth))
         .with_state(state.clone());
 
     // 取出监听地址（state 已通过上面的 clone 移入 Router，这里读取原 state 副本）。
@@ -2274,7 +2348,12 @@ pub async fn run_server() -> bool {
         }
     };
 
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .unwrap();
     true
 }
 
@@ -2336,7 +2415,11 @@ mod tests {
             ));
         let remote = axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 4000)));
         let request = |path: &str, token: Option<&str>| {
-            let mut builder = axum::http::Request::builder().uri(path).extension(remote);
+            let mut builder = axum::http::Request::builder()
+                .uri(path)
+                .extension(remote)
+                .header(axum::http::header::HOST, "127.0.0.1:3005")
+                .header("x-subhub-request", "1");
             if let Some(token) = token {
                 builder =
                     builder.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
@@ -2361,6 +2444,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(allowed.status(), axum::http::StatusCode::OK);
+        let rebound = axum::http::Request::builder()
+            .uri("/api/private")
+            .extension(remote)
+            .header(axum::http::header::HOST, "attacker.example")
+            .header("x-subhub-request", "1")
+            .header(axum::http::header::AUTHORIZATION, "Bearer secret")
+            .body(Body::empty())
+            .unwrap();
+        let rebound = app.clone().oneshot(rebound).await.unwrap();
+        assert_eq!(rebound.status(), axum::http::StatusCode::FORBIDDEN);
+        let cross_site = axum::http::Request::builder()
+            .uri("/api/private")
+            .extension(remote)
+            .header(axum::http::header::HOST, "127.0.0.1:3005")
+            .header("x-subhub-request", "1")
+            .header(axum::http::header::ORIGIN, "http://attacker.example")
+            .body(Body::empty())
+            .unwrap();
+        let cross_site = app.clone().oneshot(cross_site).await.unwrap();
+        assert_eq!(cross_site.status(), axum::http::StatusCode::FORBIDDEN);
+        let no_header = axum::http::Request::builder()
+            .uri("/api/private")
+            .extension(remote)
+            .header(axum::http::header::HOST, "127.0.0.1:3005")
+            .body(Body::empty())
+            .unwrap();
+        let no_header = app.clone().oneshot(no_header).await.unwrap();
+        assert_eq!(no_header.status(), axum::http::StatusCode::FORBIDDEN);
         for path in ["/api/health", "/sub"] {
             let public = app.clone().oneshot(request(path, None)).await.unwrap();
             assert_eq!(public.status(), axum::http::StatusCode::OK);
@@ -2369,6 +2480,8 @@ mod tests {
         let local_request = axum::http::Request::builder()
             .uri("/api/private")
             .extension(local)
+            .header(axum::http::header::HOST, "127.0.0.1:3005")
+            .header("x-subhub-request", "1")
             .body(Body::empty())
             .unwrap();
         let local = app.oneshot(local_request).await.unwrap();
@@ -2502,6 +2615,38 @@ mod tests {
             lan_ip: None,
             persist_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    #[tokio::test]
+    async fn write_handler_reports_persistence_failure() {
+        let path = std::env::temp_dir().join(format!(
+            "subhub_persist_failure_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = super::db::Db::open(Some(path.clone())).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "CREATE TRIGGER fail_sub BEFORE INSERT ON subscriptions \
+                 BEGIN SELECT RAISE(ABORT, 'forced'); END",
+                [],
+            )
+            .unwrap();
+        let mut state = test_state();
+        state.db = Some(db);
+        let mut proxy = Proxy::new("dead".into(), ProxyType::Ss, "1.1.1.1".into(), 8388);
+        proxy.available = Some(false);
+        state.store.lock_ok()[0].proxies.push(proxy);
+        let result = super::handlers::maintenance::cleanup_bad(axum::extract::State(state)).await;
+        assert_eq!(
+            result.unwrap_err().0,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

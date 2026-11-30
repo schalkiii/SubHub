@@ -27,6 +27,7 @@ OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({})
 )  # bypass local proxy
 INITIAL_SUB_IDS = set()
+REQUEST_HEADERS = {"X-SubHub-Request": "1"}
 
 # 本测试会写入并删除订阅数据，只能连接显式指定的隔离实例：
 #   SUBHUB_DB=D:/tmp/sa_test2/subhub.db SUBHUB_PORT=3006 SUBHUB_TEST_MODE=1 \
@@ -53,17 +54,29 @@ def call(path, body=None, method=None):
     if method is None:
         method = "POST" if body is not None else "GET"
     data = json.dumps(body).encode() if body is not None else None
+    headers = dict(REQUEST_HEADERS)
+    if data:
+        headers["content-type"] = "application/json"
     req = urllib.request.Request(
         BASE + path,
         data=data,
         method=method,
-        headers={"content-type": "application/json"} if data else {},
+        headers=headers,
     )
     # 60s：无效代理用例会让服务端等满 reqwest 的 20s 超时后才记录 last_error。
     with OPENER.open(req, timeout=60) as r:
         ct = r.headers.get("content-type", "")
         text = r.read().decode()
         return json.loads(text) if "application/json" in ct else text
+
+
+def raw_status(path, headers):
+    request = urllib.request.Request(BASE + path, headers=headers)
+    try:
+        with OPENER.open(request, timeout=10) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
 
 
 def sse(path, params):
@@ -73,7 +86,9 @@ def sse(path, params):
     ({results, removed, threshold}) no longer exists.
     """
     qs = urllib.parse.urlencode(params)
-    req = urllib.request.Request(f"{BASE}{path}?{qs}", method="GET")
+    req = urllib.request.Request(
+        f"{BASE}{path}?{qs}", method="GET", headers=REQUEST_HEADERS
+    )
     events, summary = [], None
     with OPENER.open(req, timeout=180) as r:
         for raw in r:
@@ -137,6 +152,20 @@ def main():
         raise SystemExit(
             "Refusing to run: test server already contains subscriptions."
         )
+    assert raw_status("/api/subscriptions", {}) == 403
+    assert raw_status(
+        "/api/subscriptions",
+        {"Host": "attacker.example", "X-SubHub-Request": "1"},
+    ) == 403
+    assert raw_status(
+        "/api/subscriptions",
+        {
+            "Host": urllib.parse.urlsplit(BASE).netloc,
+            "X-SubHub-Request": "1",
+            "Origin": "http://attacker.example",
+        },
+    ) == 403
+    print("  API Host/Origin/request-header gates: ✅")
 
     print("== add clash subscription ==")
     r = call("/api/subscriptions", {"urls": []})  # empty to ensure clean-ish
@@ -688,13 +717,16 @@ proxies:
     assert (
         "tested" in summary and "removed" in summary and "threshold" in summary
     )
+    assert summary["tested"] > 0, "Done must report tested nodes"
+    assert 0 < summary["reachable"] <= summary["tested"], summary
     progress = [e for e in events if e.get("type") == "Progress"]
     assert progress, "speedtest must emit Progress events"
     local = [e for e in progress if e.get("name") == "LG-LocalTest"]
     print("  LG-LocalTest:", local[-1] if local else "n/a")
-    if local:
-        assert local[-1]["available"] is True, "local should be reachable"
-        assert local[-1].get("tcp_latency_ms") is not None
+    assert local, "speedtest must emit Progress for LG-LocalTest"
+    local_result = local[-1]
+    assert local_result["available"] is True, "local should be reachable"
+    assert local_result.get("tcp_latency_ms") is not None
 
     print("== speedtest mode=untested (scoped SSE run) ==")
     events2, summary2 = sse(
@@ -892,7 +924,9 @@ proxies:
     assert after == before - 1
 
     print("== index.html ==")
-    html = OPENER.open(BASE + "/", timeout=10).read().decode()
+    req = urllib.request.Request(BASE + "/", headers=REQUEST_HEADERS)
+    with OPENER.open(req, timeout=10) as response:
+        html = response.read().decode()
     print(
         "  bytes:",
         len(html),

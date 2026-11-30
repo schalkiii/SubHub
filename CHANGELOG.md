@@ -155,6 +155,21 @@
 - 最终隔离 E2E 全部通过；发行版重建重启后 jmssub HTTP 6/6、进度 12/12，
   最终共享取消修复版平均 508ms。
 
+### 继续审查与完善（2026-11-30）
+
+- 管理 API 增加 Host、Origin、Sec-Fetch-Site 和 `X-SubHub-Request` 门禁，
+  防止 DNS 重绑定与 CSRF；修正 Axum 中间件注册顺序并注入 ConnectInfo。
+- `proxy-test` 只允许公网 http/https 目标，拒绝回环、私网、保留地址和重定向，
+  错误信息不再回显完整 URL。
+- SQLite 写失败返回 500，SSE 停止发送成功汇总；设置多键写入改为单事务，
+  全部成功后才更新内存；Gist 元数据写入纳入持久化锁。
+- 共享 mihomo 使用统一引擎参数构造，改名二进制可通过
+  `SUBHUB_ENGINE_TYPE=mihomo` 正常工作。
+- E2E 增加生产路由安全门禁断言；新增 Playwright WebUI smoke；Gitleaks 改为
+  固定版本 CLI 显式扫描全部 Git 历史。
+- 211 个常规 Rust 测试、Clippy、WebUI smoke、隔离 E2E 和实际安全请求回归通过；
+  发行版重建重启后 jmssub HTTP 6/6、进度 12/12，平均 650ms。
+
 ## [安全] 凭据外泄处置（2026-10-28）
 
 - **移除并抹除**：`docs/import_sparkle_subs.py`、`docs/patch_sparkle_names.py`

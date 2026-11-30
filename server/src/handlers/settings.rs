@@ -74,14 +74,7 @@ pub(crate) async fn get_settings(State(state): State<AppState>) -> Json<Settings
     Json(build_settings_resp(&state))
 }
 
-fn persist_setting(state: &AppState, key: &str, value: &str) -> Result<(), String> {
-    if let Some(db) = &state.db {
-        db.meta_set(key, value)?;
-    }
-    Ok(())
-}
-
-/// Patch global runtime settings (persisted to the SQLite `meta` table).
+/// Patch global runtime settings atomically in SQLite before updating memory.
 pub(crate) fn apply_settings(state: &AppState, req: SettingsReq) -> Result<SettingsResp, String> {
     let _persist_guard = state.persist_lock.lock_ok();
     let validated_engine_bin = req
@@ -89,115 +82,102 @@ pub(crate) fn apply_settings(state: &AppState, req: SettingsReq) -> Result<Setti
         .as_deref()
         .map(validate_engine_bin)
         .transpose()?;
-    if let Some(v) = req.use_proxy {
-        persist_setting(state, "use_proxy", if v { "1" } else { "0" })?;
-        *state.use_proxy.lock_ok() = v;
+    let mut entries = Vec::new();
+    if let Some(value) = req.use_proxy {
+        entries.push(("use_proxy".into(), if value { "1" } else { "0" }.into()));
     }
-
-    if let Some(sec) = req.auto_refresh_sec {
-        let sec = clamp_schedule(sec);
-        persist_setting(state, "auto_refresh_sec", &sec.to_string())?;
-        *state.auto_refresh_sec.lock_ok() = sec;
+    if let Some(seconds) = req.auto_refresh_sec {
+        entries.push((
+            "auto_refresh_sec".into(),
+            clamp_schedule(seconds).to_string(),
+        ));
     }
-
-    if let Some(sec) = req.node_health_check_sec {
-        let sec = clamp_schedule(sec);
-        persist_setting(state, "node_health_check_sec", &sec.to_string())?;
-        *state.node_health_check_sec.lock_ok() = sec;
+    if let Some(seconds) = req.node_health_check_sec {
+        entries.push((
+            "node_health_check_sec".into(),
+            clamp_schedule(seconds).to_string(),
+        ));
     }
-
-    // default pull-proxy: empty string clears it (None), otherwise stored as-is
-    if let Some(p) = &req.default_fetch_proxy {
-        let val = p.trim();
-        let next = if val.is_empty() {
-            None
-        } else {
-            Some(val.to_string())
-        };
-        persist_setting(
-            state,
-            "default_fetch_proxy",
-            if next.is_some() { val } else { "" },
-        )?;
-        *state.default_fetch_proxy.lock_ok() = next.clone();
+    if let Some(proxy) = &req.default_fetch_proxy {
+        entries.push(("default_fetch_proxy".into(), proxy.trim().to_string()));
     }
-
-    // Top-N export size: persisted so it survives restarts.
-    // 上限与其他数值字段一样做 sanity clamp（0 = 不限量，仍允许）。
-    if let Some(n) = req.top_n {
-        let n = if n > 100_000 { 100_000 } else { n };
-        persist_setting(state, "top_n", &n.to_string())?;
-        *state.top_n.lock_ok() = n;
+    if let Some(value) = req.top_n {
+        entries.push(("top_n".into(), value.min(100_000).to_string()));
     }
-
-    // External engine binary: empty string clears it (engine disabled).
-    if let Some(next) = validated_engine_bin {
-        persist_setting(state, "engine_bin", next.as_deref().unwrap_or_default())?;
-        *state.engine_bin.lock_ok() = next.clone();
+    if let Some(engine) = &validated_engine_bin {
+        entries.push((
+            "engine_bin".into(),
+            engine.as_deref().unwrap_or_default().into(),
+        ));
     }
-
-    // Auto-remove threshold: 0 disables auto-removal (the safe default).
-    if let Some(n) = req.remove_after_fails {
-        let n = n.min(1000); // sanity cap; 1000 consecutive failures is absurd
-        persist_setting(state, "remove_after_fails", &n.to_string())?;
-        *state.remove_after_fails.lock_ok() = n;
+    if let Some(value) = req.remove_after_fails {
+        entries.push(("remove_after_fails".into(), value.min(1000).to_string()));
     }
-
-    if let Some(n) = req.remove_sub_after_days {
-        let n = n.min(3650); // 十年上限，防止误填巨大值
-        persist_setting(state, "remove_sub_after_days", &n.to_string())?;
-        *state.remove_sub_after_days.lock_ok() = n;
+    if let Some(value) = req.remove_sub_after_days {
+        entries.push(("remove_sub_after_days".into(), value.min(3650).to_string()));
     }
-
-    // 外部访问主机：空字符串清除（回退到本机 IP / localhost）。
-    if let Some(h) = &req.external_host {
-        let val = h.trim();
-        let next = if val.is_empty() {
-            None
-        } else {
-            Some(val.to_string())
-        };
-        persist_setting(
-            state,
-            "external_host",
-            if next.is_some() { val } else { "" },
-        )?;
-        *state.external_host.lock_ok() = next.clone();
+    if let Some(host) = &req.external_host {
+        entries.push(("external_host".into(), host.trim().to_string()));
     }
-
-    // 绑定地址：仅记录，需重启生效（重启时由 SUBHUB_BIND / 持久化值决定监听网卡）。
-    if let Some(b) = &req.bind_addr {
-        let val = b.trim();
-        if !val.is_empty() {
-            persist_setting(state, "bind_addr", val)?;
-            *state.bind_addr.lock_ok() = val.to_string();
+    if let Some(bind) = &req.bind_addr {
+        let bind = bind.trim();
+        if !bind.is_empty() {
+            entries.push(("bind_addr".into(), bind.to_string()));
         }
     }
-
-    // GitHub 账号：空字符串清除。
-    if let Some(u) = &req.github_user {
-        let val = u.trim();
-        let next = if val.is_empty() {
-            None
-        } else {
-            Some(val.to_string())
-        };
-        persist_setting(state, "github_user", if next.is_some() { val } else { "" })?;
-        *state.github_user.lock_ok() = next.clone();
+    if let Some(user) = &req.github_user {
+        entries.push(("github_user".into(), user.trim().to_string()));
+    }
+    if let Some(credential) = &req.github_token {
+        entries.push(("github_token".into(), credential.trim().to_string()));
+    }
+    if let Some(db) = &state.db {
+        db.meta_set_many(&entries)?;
     }
 
-    // GitHub token：空字符串清除。出于安全，get_settings 只回传「是否已配置」。
-    if let Some(t) = &req.github_token {
-        let val = t.trim();
-        let next = if val.is_empty() {
-            None
-        } else {
-            Some(val.to_string())
-        };
-        persist_setting(state, "github_token", if next.is_some() { val } else { "" })?;
-        *state.github_token.lock_ok() = next.clone();
+    if let Some(value) = req.use_proxy {
+        *state.use_proxy.lock_ok() = value;
     }
-
+    if let Some(seconds) = req.auto_refresh_sec {
+        *state.auto_refresh_sec.lock_ok() = clamp_schedule(seconds);
+    }
+    if let Some(seconds) = req.node_health_check_sec {
+        *state.node_health_check_sec.lock_ok() = clamp_schedule(seconds);
+    }
+    if let Some(proxy) = &req.default_fetch_proxy {
+        let value = proxy.trim();
+        *state.default_fetch_proxy.lock_ok() = (!value.is_empty()).then(|| value.to_string());
+    }
+    if let Some(value) = req.top_n {
+        *state.top_n.lock_ok() = value.min(100_000);
+    }
+    if let Some(engine) = validated_engine_bin {
+        *state.engine_bin.lock_ok() = engine;
+    }
+    if let Some(value) = req.remove_after_fails {
+        *state.remove_after_fails.lock_ok() = value.min(1000);
+    }
+    if let Some(value) = req.remove_sub_after_days {
+        *state.remove_sub_after_days.lock_ok() = value.min(3650);
+    }
+    if let Some(host) = &req.external_host {
+        let value = host.trim();
+        *state.external_host.lock_ok() = (!value.is_empty()).then(|| value.to_string());
+    }
+    if let Some(bind) = &req.bind_addr {
+        let value = bind.trim();
+        if !value.is_empty() {
+            *state.bind_addr.lock_ok() = value.to_string();
+        }
+    }
+    if let Some(user) = &req.github_user {
+        let value = user.trim();
+        *state.github_user.lock_ok() = (!value.is_empty()).then(|| value.to_string());
+    }
+    if let Some(credential) = &req.github_token {
+        let value = credential.trim();
+        *state.github_token.lock_ok() = (!value.is_empty()).then(|| value.to_string());
+    }
     Ok(build_settings_resp(state))
 }
 

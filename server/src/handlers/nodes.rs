@@ -2,7 +2,7 @@
 //! 以及节点出口地区（geo）探测。
 use crate::*;
 use crate::{
-    apply_mode, engine_bin_of, flatten_dedup, flatten_dedup_refs, now_ms, parse_desc, persist_all,
+    apply_mode, engine_bin_of, flatten_dedup, flatten_dedup_refs, now_ms, parse_desc,
     sub_to_summary, LockExt,
 };
 use axum::{
@@ -18,7 +18,7 @@ pub(crate) async fn geo_detect(
     State(state): State<AppState>,
 
     Json(req): Json<SpeedTestReq>,
-) -> Json<Vec<serde_json::Value>> {
+) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, String)> {
     let timeout_ms = req.timeout_ms.unwrap_or(8000);
 
     let mut proxies: Vec<Proxy> = {
@@ -72,10 +72,10 @@ pub(crate) async fn geo_detect(
             }
         }
 
-        persist_all(&state);
+        persist_or_500(&state)?;
     }
 
-    Json(
+    Ok(Json(
         proxies
             .iter()
             .zip(countries.iter())
@@ -91,7 +91,7 @@ pub(crate) async fn geo_detect(
                 })
             })
             .collect(),
-    )
+    ))
 }
 
 /// Composite node score in [0, 100].

@@ -61,6 +61,80 @@ jobs:
       - name: Flake8 (docs)
         run: python3 -m flake8 docs
 
+  webui-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native deps
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+      - name: Build server
+        timeout-minutes: 12
+        run: cargo build --locked -p subhub-server
+      - name: Install Playwright and Chromium
+        timeout-minutes: 6
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          python3 -m pip install --no-input --disable-pip-version-check playwright==1.63.0
+          python3 -m playwright install --with-deps chromium
+      - name: Run WebUI smoke
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEST_DIR=$(mktemp -d)
+          PORT=3007
+          SERVER_PID=""
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "::group::Server log"
+              cat "$TEST_DIR/server.log" 2>/dev/null || true
+              echo "::endgroup::"
+            fi
+            if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill "$SERVER_PID" || true
+              wait "$SERVER_PID" || true
+            fi
+            rm -rf -- "$TEST_DIR"
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          SUBHUB_TEST_MODE=1 \
+          SUBHUB_BIND=127.0.0.1 \
+          SUBHUB_PORT="$PORT" \
+          SUBHUB_DB="$TEST_DIR/subhub.db" \
+          SUBHUB_WEBUI_DIR="$GITHUB_WORKSPACE/webui" \
+            target/debug/subhub-server >"$TEST_DIR/server.log" 2>&1 &
+          SERVER_PID=$!
+
+          BASE="http://127.0.0.1:$PORT"
+          is_ready=0
+          for attempt in {1..60}; do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "Server exited before becoming ready"
+              exit 1
+            fi
+            if curl --fail --silent --show-error --noproxy '*' \
+              --connect-timeout 1 --max-time 2 "$BASE/api/health" \
+              >"$TEST_DIR/health.json"; then
+              is_ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$is_ready" -ne 1 ]; then
+            echo "Server did not become ready within 60 seconds"
+            exit 1
+          fi
+
+          SUBHUB_TEST_ALLOW=1 SUBHUB_TEST_BASE="$BASE" \
+            python3 -u docs/test_webui.py
+
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -153,8 +227,19 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: gitleaks/gitleaks-action@v3
+      - name: Install Gitleaks
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_COMMENTS: "false"
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+          GITLEAKS_VERSION: "8.30.1"
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location \
+            --connect-timeout 10 --max-time 120 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            --output "$RUNNER_TEMP/gitleaks.tar.gz"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" \
+            -C "$RUNNER_TEMP" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Scan full Git history
+        run: |
+          gitleaks detect --source . --log-opts=--all --redact \
+            --verbose --exit-code=2

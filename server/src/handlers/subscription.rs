@@ -246,7 +246,7 @@ pub(crate) async fn add_subscriptions(
         run_and_persist_speedtest_locked(&state, &fresh_nodes, 4000, 30).await;
     }
 
-    persist_all(&state);
+    persist_or_500(&state)?;
 
     Ok(Json(CountResp {
         added,
@@ -319,7 +319,7 @@ pub(crate) async fn import_raw(
         run_and_persist_speedtest_locked(&state, &new_proxies, 4000, 30).await;
     }
 
-    persist_all(&state);
+    persist_or_500(&state)?;
 
     Ok(Json(CountResp {
         added,
@@ -376,7 +376,7 @@ pub(crate) async fn export_subscriptions(State(state): State<AppState>) -> Json<
 pub(crate) async fn import_subscriptions(
     State(state): State<AppState>,
     Json(req): Json<SubImportReq>,
-) -> Json<SubImportResp> {
+) -> Result<Json<SubImportResp>, (StatusCode, String)> {
     let now = now_ms();
     let (added, replaced) = {
         let mut guard = state.store.lock_ok();
@@ -483,14 +483,14 @@ pub(crate) async fn import_subscriptions(
         (total, guard.len())
     };
 
-    persist_all(&state);
+    persist_or_500(&state)?;
 
-    Json(SubImportResp {
+    Ok(Json(SubImportResp {
         added,
         replaced,
         total,
         subscriptions,
-    })
+    }))
 }
 
 pub(crate) async fn list_subscriptions(
@@ -556,7 +556,12 @@ pub(crate) async fn delete_proxy(
         }
     }
     if found {
-        persist_all(&state);
+        if let Err(error) = persist_all(&state) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "status": "persist_failed", "error": error })),
+            );
+        }
         (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -599,7 +604,20 @@ pub(crate) async fn delete_subscription(
         (total, subscriptions, found)
     };
 
-    persist_all(&state);
+    if found {
+        if let Err(error) = persist_all(&state) {
+            eprintln!("[db] 删除订阅后保存失败: {error}");
+            let guard = state.store.lock_ok();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(CountResp {
+                    added: 0,
+                    total: guard.iter().map(|sub| sub.proxies.len()).sum(),
+                    subscriptions: guard.len(),
+                }),
+            );
+        }
+    }
 
     // Return 404 when the id matched no subscription so callers can tell a real
     // deletion from a silent no-op (e.g. a stale or already-deleted id).
@@ -657,7 +675,12 @@ pub(crate) async fn rename_subscription(
     }
 
     if found {
-        persist_all(&state);
+        if let Err(error) = persist_all(&state) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "status": "persist_failed", "error": error })),
+            );
+        }
         (
             StatusCode::OK,
             Json(serde_json::json!({ "status": "ok", "id": id, "name": name })),
@@ -828,7 +851,7 @@ pub(crate) async fn refresh_subscription(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     match do_refresh_one(&state, &id).await {
         Some(v) => {
-            persist_all(&state);
+            persist_or_500(&state)?;
             Ok(Json(v))
         }
         // 与删除 / 单订阅测速保持一致：不存在的 id 返回 404，而不是

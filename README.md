@@ -214,6 +214,10 @@ P22–P28（解析保真、引擎健壮性、数据一致性、隐私脱敏、�
 >   远端访问 `/api/*` 必须带 `Authorization: Bearer <密钥>`，未配置时远端
 >   管理 API 返回 503。公开 `/sub` 和 `/api/health` 始终匿名。
 >
+> 所有 `/api/*` 管理请求（健康检查除外）还必须带 `X-SubHub-Request: 1`，
+> 且 Host 只能是 IP 字面量或 `localhost`；带 Origin 时必须同源，跨站
+> `Sec-Fetch-Site` 会被拒绝，以防 DNS 重绑定和 CSRF。
+>
 > **安全边界**：管理 API 与公开 `/sub` 共用监听地址。需要局域网管理时同时设置
 > `SUBHUB_BIND=0.0.0.0` 和强随机 `SUBHUB_ADMIN_TOKEN`；不需要公开订阅时设置
 > `SUBHUB_BIND=127.0.0.1`。同一机器只允许一个 SubHub 实例，第二个实例会直接
@@ -405,7 +409,8 @@ Releases：<https://github.com/schalkiii/SubHub/releases>。`v0.2.0`
 - **POST**；路径：`/api/proxy-test`；说明：**代理可达性测试**（body:
   `{"proxy":"http://127.0.0.1:7890","url":"https://..."}`）：经该代理发 HTTP
   GET（默认 gstatic `generate_204`），15s 超时，返回
-  `{ok,status；列 4：error}`，用于校验「拉取代理」是否可用
+  `{ok,status；列 4：error}`，用于校验「拉取代理」是否可用。测试目标仅允许
+  公网 http/https 地址，禁止回环、私网、保留地址和重定向，防止内网探测。
 - **GET**；路径：`/api/proxy-yaml`；说明：**取单个节点原始 YAML**（调试用）：`?fp=<fingerprint>`
   返回该节点经 `to_clash_meta`
   序列化的 clash-meta 配置（与测速引擎、导出**同源**）。便于把这份精确配置粘进 clash-verge 等客户端 1:1
@@ -919,15 +924,18 @@ Hetzner 分片（当前版本默认关闭带宽探测）—— 这些探测目�
 ## 开发与质量门禁
 
 - CI：`.github/workflows/ci.yml`，在 push / PR 时运行 core/server 测试、Clippy、
-  rustfmt、前端 JavaScript 语法、Python flake8、隔离 E2E、Tauri app 检查和
-  Gitleaks 全历史密钥扫描。
+  rustfmt、前端 JavaScript 语法、Python flake8、隔离 E2E、Playwright WebUI
+  smoke、Tauri app 检查和 Gitleaks 全历史密钥扫描。
+- 数据写入失败时，管理 API 返回 500 且不会发送测速成功汇总；后台任务只记录
+  错误。设置页的多字段修改在一个 SQLite 事务中全部成功后才更新内存。
 - 本地检查：`cargo fmt --all -- --check && cargo clippy --workspace --all-targets
 -- -D warnings && cargo test -p subhub-core -p subhub-server`。
 - 协议字段参考与映射：[`docs/protocol-reference-index.md`](docs/protocol-reference-index.md)。
 - 端到端脚本：`docs/test_subhub.py`。为避免误删真实订阅，脚本默认拒绝运行；
   必须显式设置 `SUBHUB_TEST_ALLOW=1`、本机隔离地址 `SUBHUB_TEST_BASE`，并只在
   以 `SUBHUB_TEST_MODE=1` 启动的空库服务上运行。脚本会拒绝非空库，删除时只
-  选择本轮创建的订阅。
+  选择本轮创建的订阅。`docs/test_webui.py` 使用 Playwright 验证真实页面导航、
+  设置加载、请求头和控制台错误，同样要求测试模式隔离服务。
 
 ## License
 

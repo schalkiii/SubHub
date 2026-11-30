@@ -2,8 +2,8 @@
 //! 自检，以及把聚合结果同步到 GitHub Gist。
 use crate::*;
 use crate::{
-    apply_mode, client_with_proxy, engine_bin_of, flatten_dedup, is_loopback_server, persist_all,
-    redact_url, run_engine_passes, LockExt,
+    apply_mode, engine_bin_of, flatten_dedup, is_loopback_server, persist_all, redact_url,
+    run_engine_passes, LockExt,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -180,10 +180,16 @@ pub(crate) async fn gist_upload(
     };
 
     // 4) 持久化 gist_id，保证下次更新同一 Gist。
-    *state.gist_id.lock_ok() = Some(final_id.clone());
+    let _persist_guard = state.persist_lock.lock_ok();
     if let Some(db) = &state.db {
-        let _ = db.meta_set("gist_id", &final_id);
+        db.meta_set("gist_id", &final_id).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("保存 Gist 标识失败: {error}"),
+            )
+        })?;
     }
+    *state.gist_id.lock_ok() = Some(final_id.clone());
 
     // 带上与格式匹配的文件名（yaml/json/conf/txt），让 GitHub 直接以正确
     // 扩展名返回，避免部分移动端客户端无法从裸 URL 识别格式而拉到空订阅。
@@ -436,7 +442,10 @@ pub(crate) async fn run_speedtest_sse(
             crate::PersistMode::Full,
             has_engine,
         );
-        persist_all(&state);
+        if let Err(error) = persist_all(&state) {
+            eprintln!("[db] 测速结果保存失败，停止发送成功汇总: {error}");
+            return;
+        }
 
         // Aggregate a summary for the final `done` event.
         let tested = tcp_results.len();
@@ -524,6 +533,64 @@ pub(crate) async fn speedtest_subscription(
 /// Validate an upstream pull-proxy by fetching a probe URL through it. Used by
 /// the WebUI's "测试代理" button so the user can confirm the proxy works
 /// before relying on it to fetch blocked subscriptions.
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            !(a == 0
+                || a == 10
+                || a == 127
+                || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || (a == 192 && b == 0)
+                || (a == 198 && (b == 18 || b == 51))
+                || (a == 203 && b == 0))
+        }
+        std::net::IpAddr::V6(ip) => {
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_multicast()
+                || (ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0db8)
+            {
+                false
+            } else if let Some(ipv4) = ip.to_ipv4_mapped() {
+                is_public_ip(std::net::IpAddr::V4(ipv4))
+            } else {
+                true
+            }
+        }
+    }
+}
+
+async fn validate_public_test_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "测试 URL 无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("测试 URL 仅支持 http/https".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "测试 URL 缺少主机".to_string())?;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err("测试 URL 不允许指向回环、私网或保留地址".into());
+        }
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| "测试 URL 域名无法解析".to_string())?
+        .collect::<Vec<_>>();
+    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
+        return Err("测试 URL 解析到了回环、私网或保留地址".into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn proxy_test(Json(req): Json<ProxyTestReq>) -> Json<serde_json::Value> {
     let proxy = req.proxy.trim();
 
@@ -536,7 +603,10 @@ pub(crate) async fn proxy_test(Json(req): Json<ProxyTestReq>) -> Json<serde_json
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
 
-    let client = match client_with_proxy(Some(proxy)) {
+    if let Err(error) = validate_public_test_url(&test_url).await {
+        return Json(serde_json::json!({ "ok": false, "error": error }));
+    }
+    let client = match client_with_proxy_policy(Some(proxy), reqwest::redirect::Policy::none()) {
         Ok(c) => c,
 
         Err(e) => return Json(serde_json::json!({ "ok": false, "error": e })),
@@ -550,7 +620,9 @@ pub(crate) async fn proxy_test(Json(req): Json<ProxyTestReq>) -> Json<serde_json
     {
         Ok(Ok(r)) => Json(serde_json::json!({ "ok": true, "status": r.status().as_u16() })),
 
-        Ok(Err(e)) => Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        Ok(Err(e)) => {
+            Json(serde_json::json!({ "ok": false, "error": e.without_url().to_string() }))
+        }
 
         Err(_) => Json(serde_json::json!({ "ok": false, "error": "代理连接超时 (15s)" })),
     }
@@ -604,6 +676,22 @@ mod tests {
             assert_eq!(phase, "skip");
             assert_eq!(available, None);
         }
+    }
+
+    #[tokio::test]
+    async fn proxy_test_url_rejects_non_public_literals() {
+        for url in [
+            "http://127.0.0.1:3005",
+            "http://10.0.0.1/admin",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]:3005",
+            "file:///etc/passwd",
+        ] {
+            assert!(super::validate_public_test_url(url).await.is_err(), "{url}");
+        }
+        assert!(super::validate_public_test_url("https://8.8.8.8/")
+            .await
+            .is_ok());
     }
 
     #[test]

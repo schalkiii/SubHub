@@ -530,6 +530,14 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     if !std::path::Path::new(bin).exists() || proxies.is_empty() {
         return out;
     }
+    let kind = match engine_kind(bin) {
+        Ok(EngineKind::Mihomo) => EngineKind::Mihomo,
+        Ok(EngineKind::SingBox) => return out,
+        Err(error) => {
+            eprintln!("[engine] {error}");
+            return out;
+        }
+    };
 
     // 两个端口一起申请：`mixed-port` 与 `external-controller` 撞号会让 mihomo
     // 直接启动失败，整批节点静默回落 TCP（见 `alloc_ports` 的说明）。
@@ -564,16 +572,10 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     }
 
     let mut cmd = Command::new(bin);
-    let config_flag = if bin.to_ascii_lowercase().contains("mihomo")
-        || bin.to_ascii_lowercase().contains("clash")
-    {
-        "-f"
-    } else {
-        "-c"
-    };
-    cmd.arg(config_flag)
-        .arg(&cfg_path)
-        .stdout(std::process::Stdio::inherit())
+    for arg in engine_args(kind, &cfg_path) {
+        cmd.arg(arg);
+    }
+    cmd.stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
     #[cfg(windows)]
     {

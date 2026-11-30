@@ -361,6 +361,32 @@ impl Db {
         rows.next().and_then(|r| r.ok())
     }
 
+    /// Persist multiple settings atomically so a failed request cannot leave
+    /// only the first few keys applied.
+    pub fn meta_set_many(&self, entries: &[(String, String)]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self
+            .connect()
+            .ok_or_else(|| "无法打开数据库连接".to_string())?;
+        let transaction = conn
+            .transaction()
+            .map_err(|error| format!("开始设置写入事务失败: {error}"))?;
+        for (key, value) in entries {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![key, value],
+                )
+                .map_err(|error| format!("写入设置 {key} 失败: {error}"))?;
+        }
+        transaction
+            .commit()
+            .map_err(|error| format!("提交设置写入事务失败: {error}"))?;
+        Ok(())
+    }
+
     /// Persist a single key/value setting into the `meta` table.
     pub fn meta_set(&self, key: &str, value: &str) -> Result<(), String> {
         let conn = self
@@ -439,6 +465,26 @@ mod tests {
             )
             .unwrap();
         assert!(db.meta_set("key", "value").is_err());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn meta_set_many_rolls_back_all_keys_on_failure() {
+        let (db, path) = temp_db();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "CREATE TRIGGER fail_second BEFORE INSERT ON meta \
+                 WHEN NEW.key = 'second' BEGIN SELECT RAISE(ABORT, 'forced'); END",
+                [],
+            )
+            .unwrap();
+        let entries = vec![
+            ("first".to_string(), "one".to_string()),
+            ("second".to_string(), "two".to_string()),
+        ];
+        assert!(db.meta_set_many(&entries).is_err());
+        assert_eq!(db.meta_get("first"), None);
         cleanup(&path);
     }
 

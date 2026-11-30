@@ -205,3 +205,12 @@ E2E 只验证 loopback 与 opt-in，仍可能误连真实 3005 实例并删除�
   时零上传请求并显示拒绝原因。
 - 2026-11-30：最终隔离 E2E 全部通过；发行版重建重启后 jmssub HTTP 6/6、
   进度 12/12，共享取消修复版平均 508ms。
+- 2026-11-30：继续审查确认 9 项问题并修复：持久化错误传播、Gist 元数据锁、
+  设置原子写、共享引擎参数、DNS 重绑定/CSRF、proxy-test SSRF、E2E 假绿、
+  Playwright smoke 和 Gitleaks 全历史扫描。
+- 2026-11-30：实际请求回归发现并修复 Axum layer 注册顺序与 ConnectInfo 缺失；
+  缺少请求头、恶意 Host、跨站 Origin/Sec-Fetch-Site 均返回 403，公网代理测试
+  正常，私网/元数据目标被拒绝。
+- 2026-11-30：211 个常规 Rust 测试、Clippy、WebUI smoke、隔离 E2E 通过；
+  设置事务回滚、持久化失败 500 和代理目标边界均有自动化回归；发行版重建
+  重启后 jmssub HTTP 6/6、进度 12/12，平均 650ms。

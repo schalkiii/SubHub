@@ -1,13 +1,13 @@
 //! 流媒体解锁检测：逐个节点拉起引擎，探测各流媒体服务的解锁状态与解锁地区。
 use crate::*;
-use crate::{apply_mode, engine_bin_of, flatten_dedup, now_ms, persist_all, LockExt};
-use axum::{extract::State, Json};
+use crate::{apply_mode, engine_bin_of, flatten_dedup, now_ms, LockExt};
+use axum::{extract::State, http::StatusCode, Json};
 use subhub_core::{Proxy, ProxyUnlock};
 pub(crate) async fn unlock_detect(
     State(state): State<AppState>,
 
     Json(req): Json<SpeedTestReq>,
-) -> Json<Vec<serde_json::Value>> {
+) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, String)> {
     let timeout_ms = req.timeout_ms.unwrap_or(8000);
 
     let mut proxies: Vec<Proxy> = {
@@ -55,10 +55,10 @@ pub(crate) async fn unlock_detect(
             }
         }
 
-        persist_all(&state);
+        persist_or_500(&state)?;
     }
 
-    Json(
+    Ok(Json(
         proxies
             .iter()
             .zip(unlocks.iter())
@@ -74,5 +74,5 @@ pub(crate) async fn unlock_detect(
                 })
             })
             .collect(),
-    )
+    ))
 }

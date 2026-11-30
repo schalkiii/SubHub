@@ -11,7 +11,9 @@ use subhub_core::{apply_transform, export_str, region_fixup_for_export};
 /// Resin circuit-breaker style cleanup: drop nodes that have been tested and
 /// found unavailable (`available == Some(false)`) across all subscriptions.
 /// Returns how many were removed. Keeps `untested` (None) nodes untouched.
-pub(crate) async fn cleanup_bad(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub(crate) async fn cleanup_bad(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let mut removed = 0usize;
 
     {
@@ -33,9 +35,11 @@ pub(crate) async fn cleanup_bad(State(state): State<AppState>) -> Json<serde_jso
         }
     }
 
-    persist_all(&state);
+    persist_or_500(&state)?;
 
-    Json(serde_json::json!({ "status": "ok", "removed": removed }))
+    Ok(Json(
+        serde_json::json!({ "status": "ok", "removed": removed }),
+    ))
 }
 
 /// 删除「连续 N 天没有任何可用节点」的订阅。N 取自 `remove_sub_after_days`（0 = 禁用）。
@@ -45,10 +49,10 @@ pub(crate) async fn cleanup_bad(State(state): State<AppState>) -> Json<serde_jso
 ///   距现在已超过 N 天则从 store 移除。
 ///
 /// 返回被删除的订阅数量。
-pub(crate) fn prune_dead_subscriptions(state: &AppState, now: u64) -> usize {
+pub(crate) fn prune_dead_subscriptions(state: &AppState, now: u64) -> Result<usize, String> {
     let days = *state.remove_sub_after_days.lock_ok();
     if days == 0 {
-        return 0;
+        return Ok(0);
     }
     // 把「天」换算成毫秒，注意 u64 溢出保护（与 auto-refresh 思路一致）。
     let cutoff_ms = days.saturating_mul(24 * 60 * 60 * 1000);
@@ -76,15 +80,24 @@ pub(crate) fn prune_dead_subscriptions(state: &AppState, now: u64) -> usize {
         before - guard.len()
     };
     if removed > 0 {
-        persist_all(state);
+        persist_all(state)?;
     }
-    removed
+    Ok(removed)
 }
 
 /// POST /api/subscriptions/prune — 立即清理「连续 N 天无可用节点」的订阅。
-pub(crate) async fn prune_subscriptions(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let removed = prune_dead_subscriptions(&state, now_ms());
-    Json(serde_json::json!({ "status": "ok", "removed": removed }))
+pub(crate) async fn prune_subscriptions(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let removed = prune_dead_subscriptions(&state, now_ms()).map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("清理订阅后保存失败: {error}"),
+        )
+    })?;
+    Ok(Json(
+        serde_json::json!({ "status": "ok", "removed": removed }),
+    ))
 }
 
 /// Return the top-N nodes by composite score as JSON. `n` comes from the query

@@ -16,6 +16,7 @@ const saveAdminToken = (token) => {
 };
 const withAdminAuth = (opts = {}) => {
   const headers = new Headers(opts.headers || {});
+  headers.set("X-SubHub-Request", "1");
   const token = readAdminToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
   return { ...opts, headers };
