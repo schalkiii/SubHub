@@ -15,7 +15,7 @@ jobs:
     # （P27 的 accept/join 死锁就是这么在 Linux 上静默挂住的）。
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install native deps
@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -41,9 +41,120 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - name: Format check
         run: cargo fmt --all -- --check
+
+  frontend-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - name: JavaScript syntax check
+        run: node --check webui/app.js
+      - name: Install flake8
+        timeout-minutes: 2
+        run: python3 -m pip install --no-input --disable-pip-version-check flake8==7.4.1
+      - name: Flake8 (docs)
+        run: python3 -m flake8 docs
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native deps
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+      - name: Build server
+        timeout-minutes: 12
+        run: cargo build --locked -p subhub-server
+      - name: Run isolated E2E
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEST_DIR=$(mktemp -d)
+          PORT=3006
+          SERVER_PID=""
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "::group::Server log"
+              cat "$TEST_DIR/server.log" 2>/dev/null || true
+              echo "::endgroup::"
+            fi
+            if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill "$SERVER_PID" || true
+              wait "$SERVER_PID" || true
+            fi
+            rm -rf -- "$TEST_DIR"
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          SUBHUB_TEST_MODE=1 \
+          SUBHUB_BIND=127.0.0.1 \
+          SUBHUB_PORT="$PORT" \
+          SUBHUB_DB="$TEST_DIR/subhub.db" \
+            target/debug/subhub-server >"$TEST_DIR/server.log" 2>&1 &
+          SERVER_PID=$!
+
+          BASE="http://127.0.0.1:$PORT"
+          is_ready=0
+          for attempt in {1..60}; do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "Server exited before becoming ready"
+              exit 1
+            fi
+            if curl --fail --silent --show-error --noproxy '*' \
+              --connect-timeout 1 --max-time 2 "$BASE/api/health" \
+              >"$TEST_DIR/health.json"; then
+              is_ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$is_ready" -ne 1 ]; then
+            echo "Server did not become ready within 60 seconds"
+            exit 1
+          fi
+
+          SUBHUB_TEST_ALLOW=1 SUBHUB_TEST_BASE="$BASE" \
+            python3 -u docs/test_subhub.py
+
+  tauri-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Tauri Linux deps
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential curl wget file libxdo-dev libssl-dev pkg-config \
+            libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev
+      - name: Check Tauri app
+        timeout-minutes: 15
+        run: cargo check --locked -p subhub-app
+
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"

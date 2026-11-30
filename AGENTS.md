@@ -40,6 +40,10 @@ Tauri v2 桌面壳。
 - **E2E 必须三重隔离**：`SUBHUB_TEST_ALLOW=1` + 本机 `SUBHUB_TEST_BASE` +
   服务端 `SUBHUB_TEST_MODE=1` 空库；脚本会拒绝非空库。远程管理另需
   `SUBHUB_ADMIN_TOKEN`，本机回环免登录，公开 `/sub` 始终匿名。
+- **引擎取消必须贯穿子进程生命周期**：新增探测路径要把 `cancel` 传入启动等待、
+  在途 future 和信号量等待；只停止调度下一节点不算取消。
+- **CI 是发布硬门禁**：`.github/workflows/ci.yml` 覆盖 core/server、前端语法、
+  Python flake8、隔离 E2E、Tauri app 检查和 Gitleaks；改 CI 必须保持这些门禁。
 
 ## 技术栈与目录
 

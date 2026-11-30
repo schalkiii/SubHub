@@ -209,7 +209,13 @@ static ENGINE_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// a proxied `reqwest::Client` to `f`, then tear the engine down. Returns
 /// `None` if the engine can't start / the port never opens / the node isn't
 /// exportable (so the engine couldn't run it anyway) —never throws.
-async fn with_engine<R, F, Fut>(p: &Proxy, bin: &str, timeout_ms: u64, f: F) -> Option<R>
+async fn with_engine<R, F, Fut>(
+    p: &Proxy,
+    bin: &str,
+    timeout_ms: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    f: F,
+) -> Option<R>
 where
     F: FnOnce(reqwest::Client) -> Fut,
 
@@ -219,7 +225,7 @@ where
 
     // missing required fields). Spawning an engine for them is wasted work —    // they can never be measured and the TCP path already handles liveness.
 
-    if !p.is_exportable() {
+    if !p.is_exportable() || is_cancelled(&cancel) {
         return None;
     }
 
@@ -288,7 +294,14 @@ where
     // 时 mihomo 起进程 + 开 mixed-port 常超过 4s；超时过短会让这些节点被误判
     // engine 不可用 → 回退 TCP → 错误标「可用」。放宽到 15s：端口一旦就绪立即返回，
     // 只兜底真正起不来的少数节点，不会拖慢已热身的引擎。
-    if !engine_ready(&mut _guard.child, port, Duration::from_millis(15000)).await {
+    if !engine_ready(
+        &mut _guard.child,
+        port,
+        Duration::from_millis(15000),
+        cancel.clone(),
+    )
+    .await
+    {
         return None;
     }
 
@@ -302,9 +315,7 @@ where
         .build()
         .ok()?;
 
-    let result = f(client).await;
-
-    Some(result)
+    await_with_cancel(cancel, f(client)).await
 }
 
 /// 单个节点完成的探测结果集合。mihomo 的 HTTP 存活探测走共享批次引擎；
@@ -326,6 +337,13 @@ pub struct EngineProbe {
 
 /// 引擎探测完成时回调传回的结构（供 SSE 实时更新 UI）。携带 fingerprint
 /// 让前端能定位到表格行并就地 patch，而不必等整批测完后重拉。
+#[derive(Clone)]
+struct ProbeHooks {
+    on_http: Option<Arc<dyn Fn(EngineProgress) + Send + Sync>>,
+    on_bw: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineProgress {
     pub fingerprint: String,
@@ -377,6 +395,27 @@ fn is_cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
     cancel
         .as_ref()
         .is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+async fn wait_for_cancel(cancel: Option<Arc<AtomicBool>>) {
+    let Some(flag) = cancel else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    while !flag.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn await_with_cancel<R>(
+    cancel: Option<Arc<AtomicBool>>,
+    future: impl std::future::Future<Output = R>,
+) -> Option<R> {
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel) => None,
+        result = future => Some(result),
+    }
 }
 
 /// 对每个节点**只拉起一次** engine 进程，在同一进程内串行完成 `plan` 要求的探测项，
@@ -437,7 +476,12 @@ pub async fn probe_all_shared(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         let batch = &proxies[start..end];
 
         // shared 批次同样受全局 OS 进程上限约束，不能绕过 per-node 路径的信号量。
-        let Ok(_global) = engine_process_sem().clone().acquire_owned().await else {
+        let global = tokio::select! {
+            biased;
+            result = engine_process_sem().clone().acquire_owned() => result,
+            _ = wait_for_cancel(cancel.clone()) => break,
+        };
+        let Ok(_global) = global else {
             break;
         };
         if is_cancelled(&cancel) {
@@ -559,14 +603,28 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     // 这里返回的整批 `None` 会被 `persist_results` 当作「本轮没跑引擎」处理
     // （只降级不升级），所以不会把死节点标绿；但如果日志里只有「未就绪」一行，
     // 用户看到的就是「全部节点变成未实测」，无从判断是引擎坏了还是订阅坏了。
-    if !engine_ready(&mut guard.child, port, Duration::from_millis(15000)).await {
+    if !engine_ready(
+        &mut guard.child,
+        port,
+        Duration::from_millis(15000),
+        cancel.clone(),
+    )
+    .await
+    {
         eprintln!(
             "[engine] mixed-port {port} 未就绪 —— 本批 {} 个节点未做引擎实测（引擎故障，非节点不通）",
             proxies.len()
         );
         return out;
     }
-    if !engine_ready(&mut guard.child, ctrl_port, Duration::from_millis(15000)).await {
+    if !engine_ready(
+        &mut guard.child,
+        ctrl_port,
+        Duration::from_millis(15000),
+        cancel.clone(),
+    )
+    .await
+    {
         eprintln!(
             "[engine] external-controller {ctrl_port} 未就绪 —— 本批 {} 个节点未做引擎实测（引擎故障，非节点不通）",
             proxies.len()
@@ -613,7 +671,12 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         let Some(name) = name_opt.clone() else {
             continue;
         };
-        let Ok(permit) = sem.clone().acquire_owned().await else {
+        let permit = tokio::select! {
+            biased;
+            result = sem.clone().acquire_owned() => result,
+            _ = wait_for_cancel(cancel.clone()) => break,
+        };
+        let Ok(permit) = permit else {
             break;
         };
         if is_cancelled(&cancel) {
@@ -634,14 +697,19 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     let t_probe = Instant::now();
     let mut ok_cnt = 0usize;
     let mut tasks = tasks.into_iter().enumerate();
-    while let Some((j, t)) = tasks.next() {
-        if is_cancelled(&cancel) {
-            for (_, remaining) in tasks {
-                remaining.abort();
+    while let Some((j, mut t)) = tasks.next() {
+        let completed = tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel.clone()) => {
+                t.abort();
+                for (_, remaining) in tasks {
+                    remaining.abort();
+                }
+                break;
             }
-            break;
-        }
-        let (i, fp, disp_name, disp_server, res) = match t.await {
+            result = &mut t => result,
+        };
+        let (i, fp, disp_name, disp_server, res) = match completed {
             Ok(v) => v,
             // 任务 panic / 被取消：仍要发一个进度事件，否则前端那一行永远停在
             // 「未实测」并且日志里没有任何线索（旧写法是 `if let Ok(..)` 静默跳过）。
@@ -853,13 +921,23 @@ pub async fn probe_all(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         if is_cancelled(&cancel) {
             break;
         }
-        let Ok(permit) = sem.clone().acquire_owned().await else {
+        let permit = tokio::select! {
+            biased;
+            result = sem.clone().acquire_owned() => result,
+            _ = wait_for_cancel(cancel.clone()) => break,
+        };
+        let Ok(permit) = permit else {
             break;
         };
         // 全局上限：局部信号量只约束本次调用，「测速 / 出口地区 / 解锁」并发触发时
         // 存活的引擎进程会成倍超过注释承诺的硬上限，正是「SubHub 测速期间同机的
         // Clash Verge 网络异常」的成因之一。
-        let Ok(global) = engine_process_sem().clone().acquire_owned().await else {
+        let global = tokio::select! {
+            biased;
+            result = engine_process_sem().clone().acquire_owned() => result,
+            _ = wait_for_cancel(cancel.clone()) => break,
+        };
+        let Ok(global) = global else {
             break;
         };
         if is_cancelled(&cancel) {
@@ -867,21 +945,15 @@ pub async fn probe_all(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         }
         let p = p.clone();
         let bin = bin.to_string();
-        let on_http = on_http.clone();
-        let on_bw = on_bw.clone();
+        let hooks = ProbeHooks {
+            on_http: on_http.clone(),
+            on_bw: on_bw.clone(),
+            cancel: cancel.clone(),
+        };
         tasks.push(tokio::spawn(async move {
             let _permit = permit;
             let _global = global;
-            probe_one(
-                p,
-                bin,
-                timeout_ms,
-                bandwidth_timeout_ms,
-                plan,
-                on_http,
-                on_bw,
-            )
-            .await
+            probe_one(p, bin, timeout_ms, bandwidth_timeout_ms, plan, hooks).await
         }));
     }
 
@@ -922,9 +994,13 @@ async fn probe_one(
     timeout_ms: u64,
     bandwidth_timeout_ms: u64,
     plan: ProbePlan,
-    on_http: Option<Arc<dyn Fn(EngineProgress) + Send + Sync>>,
-    on_bw: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    hooks: ProbeHooks,
 ) -> EngineProbe {
+    let ProbeHooks {
+        on_http,
+        on_bw,
+        cancel,
+    } = hooks;
     let name = p.name.clone();
     let fp = p.fingerprint();
     let server = p.server.clone();
@@ -935,7 +1011,7 @@ async fn probe_one(
     } else {
         timeout_ms.max(HTTP_PROBE_MIN_TIMEOUT_MS)
     };
-    with_engine(&p, &bin, client_timeout_ms, |c| async move {
+    with_engine(&p, &bin, client_timeout_ms, cancel, |c| async move {
         let mut out = EngineProbe::default();
         if plan.http_latency {
             out.http_latency = Some(latency_via(&c).await);
@@ -1304,17 +1380,24 @@ pub fn cleanup_stale_engine_processes() {
 /// wait the full `wait_port` timeout before failing, so a 200-node speedtest
 /// against a broken engine looks frozen ("tested 10 then nothing happens").
 /// Returning early turns that into a fast stream of `None` results.
-async fn engine_ready(child: &mut Child, port: u16, timeout: Duration) -> bool {
+async fn engine_ready(
+    child: &mut Child,
+    port: u16,
+    timeout: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        // If the engine already died, don't burn the rest of the budget.
-        if child.try_wait().ok().flatten().is_some() {
+        if is_cancelled(&cancel) || child.try_wait().ok().flatten().is_some() {
             return false;
         }
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            _ = wait_for_cancel(cancel.clone()) => return false,
+        }
     }
     false
 }
@@ -1322,6 +1405,104 @@ async fn engine_ready(child: &mut Child, port: u16, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::escape_yaml_scalar;
+
+    #[tokio::test]
+    async fn cancellation_interrupts_an_in_flight_probe() {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { super::await_with_cancel(Some(cancel), std::future::pending::<u8>()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
+            .await
+            .expect("取消等待不应卡住")
+            .unwrap();
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_engine_startup_wait() {
+        let mut child = if cfg!(windows) {
+            let mut command = std::process::Command::new("ping");
+            command.args(["-t", "127.0.0.1"]);
+            command
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        } else {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ready = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            super::engine_ready(
+                &mut child,
+                9,
+                std::time::Duration::from_secs(15),
+                Some(cancel),
+            ),
+        )
+        .await
+        .expect("启动等待应响应取消");
+        assert!(!ready);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SUBHUB_TEST_ENGINE_BIN and a real engine binary"]
+    async fn cancellation_kills_a_real_running_engine() {
+        let bin = std::env::var("SUBHUB_TEST_ENGINE_BIN").expect("real engine path");
+        let kind = std::env::var("SUBHUB_ENGINE_TYPE").unwrap_or_else(|_| "sing-box".into());
+        assert_eq!(
+            super::parse_engine_type(&kind).unwrap(),
+            super::EngineKind::SingBox
+        );
+        let mut proxy = subhub_core::Proxy::new(
+            "cancel-fixture".into(),
+            subhub_core::ProxyType::Ss,
+            "127.0.0.1".into(),
+            9,
+        );
+        proxy.method = Some("aes-128-gcm".into());
+        proxy.password = Some("fixture-password".into());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task_cancel = cancel.clone();
+        let task_started = started.clone();
+        let task = tokio::spawn(async move {
+            super::with_engine(&proxy, &bin, 1000, Some(task_cancel), move |_| {
+                let started = task_started.clone();
+                async move {
+                    started.store(true, std::sync::atomic::Ordering::Relaxed);
+                    std::future::pending::<()>().await
+                }
+            })
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !started.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("engine did not reach the in-flight probe");
+        let start = std::time::Instant::now();
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("cancellation did not stop the running engine promptly");
+        assert_eq!(result.unwrap(), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
 
     #[test]
     fn escape_yaml_scalar_quotes_and_escapes() {

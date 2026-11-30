@@ -142,6 +142,19 @@
   重启桌面端后复测 jmssub：HTTP 成功 6/6，平均 714ms，SSE 进度 12/12；最终
   E2E 后恢复桌面端再测为 6/6，平均 951ms，进度 12/12。
 
+### 后续完善（2026-11-30）
+
+- 引擎取消贯穿单节点与共享批次的启动等待、在途探测和信号量等待；取消后
+  abort delay 请求、回收子进程与临时目录，不再等满 HTTP 超时或引擎启动预算。
+- CI 新增前端 JavaScript、Python flake8、隔离 E2E、Tauri app 检查和 Gitleaks
+  全历史密钥扫描；所有 job 设置超时，E2E 使用临时库与进程清理 trap。
+- 真实 sing-box 取消回归通过；常规测试新增 2 个取消用例，真实引擎用例默认
+  `ignored`，只在显式提供 `SUBHUB_TEST_ENGINE_BIN` 时运行。
+- 内置浏览器真实点击回归通过：token 留空保存不清除；删除确认取消零请求；
+  Gist 不支持筛选时零上传请求并提示原因。
+- 最终隔离 E2E 全部通过；发行版重建重启后 jmssub HTTP 6/6、进度 12/12，
+  最终共享取消修复版平均 508ms。
+
 ## [安全] 凭据外泄处置（2026-10-28）
 
 - **移除并抹除**：`docs/import_sparkle_subs.py`、`docs/patch_sparkle_names.py`

@@ -913,13 +913,14 @@ server 6，本轮新增 4）；release 构建通过；`docs/test_subhub.py` 隔�
 Tele2 /
 Hetzner 分片（当前版本默认关闭带宽探测）—— 这些探测目标与判定逻辑均**直接移植 / 借鉴自 BestSub 成熟实现**（见
 `core/src/resources.rs` 文件头署名）；逐个订阅健康度与坏节点熔断清理借鉴
-**Resin**；合并导出算子管道借鉴 **sub-store**。
+**Resin**；合并导出算子管道借鉴 **sub-store**。SSE 断开后，单节点引擎的启动等待、
+在途 HTTP 请求和信号量等待都会响应取消，并回收引擎进程与临时配置目录。
 
 ## 开发与质量门禁
 
-- CI：`.github/workflows/ci.yml`，在 push / PR 时运行
-  `cargo test`、`cargo clippy -D warnings`、`cargo fmt --check`（仅 core +
-  server，不含 Tauri 打包）。
+- CI：`.github/workflows/ci.yml`，在 push / PR 时运行 core/server 测试、Clippy、
+  rustfmt、前端 JavaScript 语法、Python flake8、隔离 E2E、Tauri app 检查和
+  Gitleaks 全历史密钥扫描。
 - 本地检查：`cargo fmt --all -- --check && cargo clippy --workspace --all-targets
 -- -D warnings && cargo test -p subhub-core -p subhub-server`。
 - 协议字段参考与映射：[`docs/protocol-reference-index.md`](docs/protocol-reference-index.md)。
