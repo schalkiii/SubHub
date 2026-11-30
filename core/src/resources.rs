@@ -22,22 +22,17 @@ pub const ALIVE_TARGET: &str = "http://www.gstatic.com/generate_204";
 pub const ALIVE_EXPECT_CODE: u16 = 204;
 
 /// Bandwidth test endpoints. Each entry is tried in order; the first that yields
-/// bytes wins. On failure we fall through to the next, smaller / different-host
-/// shard to maximize the chance of getting a *real* measurement instead of a
-/// silent `None`.
+/// bytes wins.
 ///
 /// 原 BestSub 采用 cloudflare `__down`。但在「节点出口 → 测速目标」链路中该域常被
 /// 干扰/不可达（Rust 侧实测所有节点均 `error sending request`），导致引擎带宽探测
 /// 全失败、速度列空白——而 clash 用另一套目标能正常测速。这里改为跨多主机
-/// （Hetzner / OVH / Tele2，均为数据中心常规可达点）的分片列表：先 10MB 档（快节点
-/// 取真实带宽），再 1MB 档兜底（慢节点也能在带宽超时内下完）。(上传端点未接入，
-/// 见 `core/src/speedtest.rs`。)
-/// Bandwidth test endpoints, tried in order; first that yields bytes wins.
+/// （OVH / Tele2 / Hetzner，均为数据中心常规可达点）的分片列表：
 ///
-/// 1MB 档放前面：慢节点也能在带宽超时（默认 30s）内下完，给出真实测速，而不是
-/// 10MB 档在慢节点上 30s 下不完 → 超时失败 → 静默回退 TCP 假测量（节点显示绿色
-/// 但从未被真实代理校验过）。10MB 档留给快节点取更准的带宽；Hetzner 放最后兜底
-/// （本环境实测不可达，但部分网络仍可达）。
+/// **1MB 档放前面**：慢节点也能在带宽超时（默认 30s）内下完，给出真实测量，
+/// 而不是 10MB 档在慢节点上 30s 下不完 → 超时失败 → 静默回退 TCP 假测量。
+/// 10MB 档只作为前面档位失败时的兜底；Hetzner 放最后（本环境实测不可达，但部分
+/// 网络仍可达）。上传端点未接入，见 `core/src/speedtest.rs`。
 pub const SPEED_DOWNLOAD_URLS: &[&str] = &[
     "https://proof.ovh.net/files/1Mb.dat",
     "https://speedtest.tele2.net/1MB.zip",
@@ -45,7 +40,7 @@ pub const SPEED_DOWNLOAD_URLS: &[&str] = &[
     "https://speedtest.tele2.net/10MB.zip",
     "https://speed.hetzner.de/1MB.bin",
 ];
-/// Backward-compatible alias pointing at the primary (largest) shard.
+/// Backward-compatible alias pointing at the first (1MB) shard.
 pub const SPEED_DOWNLOAD_URL: &str = SPEED_DOWNLOAD_URLS[0];
 
 /// Outbound geo-IP channels (BestSub `internal/modules/country/channel/*`).

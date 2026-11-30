@@ -528,7 +528,8 @@ function healthPctCls(v) {
 }
 // Bar width (%) — 0 when unknown so the track shows empty.
 function healthPctWidth(v) {
-  return v == null ? 0 : v;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
 }
 
 // ---- traffic usage rendering (clash info block / Subscription-Userinfo) ----
@@ -961,8 +962,8 @@ document.getElementById("btn-proxy-test").addEventListener("click", async (e) =>
 // ---- global "use proxy" master switch ----
 // Backend is the source of truth: we load the current value on startup and
 // push changes to /api/settings (persisted to the SQLite meta table).
-// 跨函数共享的本机设置快照（生成订阅网址时要用到外部地址 / 局域网 IP）。
-const G_SETTINGS = { external_host: "", lan_ip: "" };
+// 跨函数共享的本机设置快照（生成订阅网址时要用到外部地址 / 局域网 IP / 监听地址）。
+const G_SETTINGS = { external_host: "", lan_ip: "", bind_addr: "", engine_bin: "" };
 
 async function loadSettings() {
   try {
@@ -995,11 +996,14 @@ async function loadSettings() {
     // 外部访问地址（生成订阅网址用）：回显已保存值，并记录本机局域网 IP 供预填。
     G_SETTINGS.external_host = s.external_host || "";
     G_SETTINGS.lan_ip = s.lan_ip || "";
+    G_SETTINGS.bind_addr = s.bind_addr || "0.0.0.0";
     G_SETTINGS.engine_bin = s.engine_bin || "";
     const extInput = document.getElementById("external-host");
     if (extInput) extInput.value = G_SETTINGS.external_host;
     const lanHint = document.getElementById("lan-ip-hint");
     if (lanHint) lanHint.textContent = G_SETTINGS.lan_ip || "（未检测到）";
+    const bindHint = document.getElementById("bind-addr-hint");
+    if (bindHint) bindHint.textContent = `${G_SETTINGS.bind_addr}（改后需重启生效）`;
     // GitHub 账号 / token 状态（出于安全，token 明文不回传，只回传是否已配置）。
     const ghUser = document.getElementById("github-user");
     if (ghUser) ghUser.value = s.github_user || "";
@@ -1766,15 +1770,50 @@ function buildSubParams() {
   return { params, unsupported };
 }
 
+// Normalize a user-supplied "external host" into a `host` / `host:port`
+// authority. The settings API only accepts bare hosts, but values restored
+// from older backups (or typed by hand before validation) may still contain a
+// scheme or path — strip those instead of producing `http://http://...`.
+function shareAuthority(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `http://${s}`);
+    if (!u.hostname) return "";
+    return u.port ? `${u.hostname}:${u.port}` : u.hostname;
+  } catch {
+    return "";
+  }
+}
+
+function authorityHasPort(authority) {
+  try {
+    return new URL(`http://${authority}`).port !== "";
+  } catch {
+    return false;
+  }
+}
+
 // Build a GET /sub URL that encodes the current format + operator transform,
 // so it can be pasted straight into a proxy client's "subscription" field.
 function buildShareUrl() {
   const { params, unsupported } = buildSubParams();
   // 生成订阅网址：优先用「外部访问地址」（如 192.168.10.111），其次本机局域网 IP，
-  // 均无效时回退到当前窗口所在主机。这样局域网 / 公网的其他设备也能直接拉取。
-  const host = G_SETTINGS.external_host || G_SETTINGS.lan_ip || window.location.hostname;
-  const port = window.location.port || "3005";
-  return { url: `http://${host}:${port}/sub?` + params.toString(), unsupported };
+  // 均无效时回退到当前窗口所在主机。携带端口的地址不重复补端口；页面本身在
+  // 默认端口（反代 80/443）时也不补 3005，避免生成打不开的地址。
+  const configured =
+    shareAuthority(G_SETTINGS.external_host) || shareAuthority(G_SETTINGS.lan_ip);
+  const pageHost = window.location.hostname;
+  const pagePort = window.location.port; // "" for default ports
+  const authority = configured
+    ? authorityHasPort(configured) || !pagePort
+      ? configured
+      : `${configured}:${pagePort}`
+    : pagePort
+      ? `${pageHost}:${pagePort}`
+      : pageHost;
+  const scheme = window.location.protocol === "https:" ? "https" : "http";
+  return { url: `${scheme}://${authority}/sub?` + params.toString(), unsupported };
 }
 
 document.getElementById("btn-gen-url").addEventListener("click", () => {

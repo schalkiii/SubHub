@@ -144,63 +144,61 @@ pub(crate) async fn add_subscriptions(
 
     let mut new_subs: Vec<Subscription> = Vec::new();
 
-    // 每个输入框条目可能是一个普通订阅 URL，也可能是一段 base64（解码后为
-    // 多行订阅 URL 列表，常见于「以 base64 形式分享的订阅合集」）。自动展开后逐个添加。
-    for raw in &req.urls {
-        for url in expand_input_entry(raw) {
-            let now = now_ms();
+    // 复用上面的展开结果（条数校验与实际添加共用一份），避免 base64 输入
+    // 被解码两次；每个条目可能是普通 URL，也可能是多行 URL 的 base64 合集。
+    for url in &expanded {
+        let now = now_ms();
 
-            let mut sub = Subscription::new(sub_name_from_url(&url), url.clone(), Vec::new());
+        let mut sub = Subscription::new(sub_name_from_url(url), url.clone(), Vec::new());
 
-            sub.fetch_proxy = effective_proxy.clone();
+        sub.fetch_proxy = effective_proxy.clone();
 
-            sub.health.last_checked_at = Some(now);
+        sub.health.last_checked_at = Some(now);
 
-            // fetch through the optional upstream proxy when the master switch is on
-            let client = match &client_template {
-                Some(c) => c.clone(),
-                None => {
-                    sub.health.last_error = shared_client
-                        .as_ref()
-                        .err()
-                        .map(|e| e.to_string())
-                        .or_else(|| Some("拉取代理不可用".to_string()));
-                    new_subs.push(sub);
-                    continue;
-                }
-            };
+        // fetch through the optional upstream proxy when the master switch is on
+        let client = match &client_template {
+            Some(c) => c.clone(),
+            None => {
+                sub.health.last_error = shared_client
+                    .as_ref()
+                    .err()
+                    .map(|e| e.to_string())
+                    .or_else(|| Some("拉取代理不可用".to_string()));
+                new_subs.push(sub);
+                continue;
+            }
+        };
 
-            match fetch_subscription_text(&client, &url).await {
-                Ok((text, userinfo)) => {
-                    let proxies = parse_subscription(&text);
-                    let (up, dl, tot, exp) = usage_from_sources(&userinfo, &text);
-                    let n = proxies.len();
-                    sub.proxies = proxies;
-                    sub.health.upload = up;
-                    sub.health.download = dl;
-                    sub.health.total = tot;
-                    sub.health.expire = exp;
-                    // 0 nodes is treated as a failed fetch: for a re-add it makes
-                    // `merge_subscriptions_by_source` keep the previous node list
-                    // instead of overwriting it with an empty one.
-                    sub.health.last_updated_at = if n == 0 { None } else { Some(now) };
-                    sub.health.last_error = if n == 0 {
-                        Some("订阅返回 0 个节点".to_string())
-                    } else {
-                        None
-                    };
-                    eprintln!("fetched {}: {n} nodes", redact_subscription_url(&url));
-                    if n == 0 {
-                        eprintln!("{}", empty_subscription_warning(&url, &text));
-                    }
-                }
-                Err(e) => {
-                    sub.health.last_error = Some(e);
+        match fetch_subscription_text(&client, url).await {
+            Ok((text, userinfo)) => {
+                let proxies = parse_subscription(&text);
+                let (up, dl, tot, exp) = usage_from_sources(&userinfo, &text);
+                let n = proxies.len();
+                sub.proxies = proxies;
+                sub.health.upload = up;
+                sub.health.download = dl;
+                sub.health.total = tot;
+                sub.health.expire = exp;
+                // 0 nodes is treated as a failed fetch: for a re-add it makes
+                // `merge_subscriptions_by_source` keep the previous node list
+                // instead of overwriting it with an empty one.
+                sub.health.last_updated_at = if n == 0 { None } else { Some(now) };
+                sub.health.last_error = if n == 0 {
+                    Some("订阅返回 0 个节点".to_string())
+                } else {
+                    None
+                };
+                eprintln!("fetched {}: {n} nodes", redact_subscription_url(url));
+                if n == 0 {
+                    eprintln!("{}", empty_subscription_warning(url, &text));
                 }
             }
-
-            new_subs.push(sub);
+            Err(e) => {
+                sub.health.last_error = Some(e);
+            }
         }
+
+        new_subs.push(sub);
     }
 
     // Remember the pull proxy as the default ONLY after at least one
@@ -369,10 +367,10 @@ pub(crate) async fn export_subscriptions(State(state): State<AppState>) -> Json<
 }
 
 /// POST /api/subscriptions/import — restore subscriptions from an export file.
-/// Merges by exported `id` (idempotent re-import into the same instance) and
-/// by URL source (cross-instance merge of remote subscriptions); new entries
-/// are appended, pasted/local entries with no URL never collide. Embedded
-/// node results are preserved (no re-fetch, no re-test).
+/// Merge rules: remote sources merge by URL; pasted/local entries merge by the
+/// stable exported `uid` (legacy backups without `uid` fall back to a unique
+/// same-name local subscription). New entries are appended. Embedded node
+/// results are preserved (no re-fetch, no re-test).
 pub(crate) async fn import_subscriptions(
     State(state): State<AppState>,
     Json(req): Json<SubImportReq>,

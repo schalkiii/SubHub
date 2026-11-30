@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -911,6 +912,43 @@ proxies:
     r = call("/api/nodes/cleanup", {})
     print("  cleanup ->", r)
     assert "removed" in r and "status" in r
+
+    print("== prune subscriptions (disabled ones are kept) ==")
+    now_ms = int(time.time() * 1000)
+    old = now_ms - 3 * 24 * 60 * 60 * 1000
+
+    def prunable(name, enabled):
+        return {
+            "id": "",
+            "uid": f"e2e-prune-{name}",
+            "name": name,
+            "source": "pasted",
+            "source_type": "local",
+            "health_enabled": enabled,
+            "proxies": [],
+            "last_checked_at": old,
+        }
+
+    call(
+        "/api/subscriptions/import",
+        {
+            "subscriptions": [
+                prunable("e2e-prune-disabled", False),
+                prunable("e2e-prune-enabled", True),
+            ]
+        },
+    )
+    call("/api/settings", {"remove_sub_after_days": 1})
+    r = call("/api/subscriptions/prune", {})
+    names = {s["name"] for s in call("/api/subscriptions")}
+    assert "e2e-prune-disabled" in names, "停用订阅不得被自动清理"
+    assert "e2e-prune-enabled" not in names, "启用且长期无可用节点的订阅应被清理"
+    assert r["removed"] >= 1, r
+    call("/api/settings", {"remove_sub_after_days": 0})
+    for s in call("/api/subscriptions"):
+        if s["name"] == "e2e-prune-disabled":
+            call(f"/api/subscriptions/{s['id']}", method="DELETE")
+    print("  ✅ prune skips disabled subscriptions")
 
     print("== delete a subscription ==")
     before_ids = {sub["id"] for sub in call("/api/subscriptions")}

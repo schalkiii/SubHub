@@ -44,6 +44,7 @@ pub(crate) async fn cleanup_bad(
 
 /// 删除「连续 N 天没有任何可用节点」的订阅。N 取自 `remove_sub_after_days`（0 = 禁用）。
 /// 判断规则：
+/// - 用户主动停用的订阅（`health.enabled == false`）永不删除；
 /// - 订阅当前仍有任一可用节点（`available == Some(true)`）→ 保留；
 /// - 否则以「最后有可用节点的时间」为基准（从未健康过则回退到最后检查时间），
 ///   距现在已超过 N 天则从 store 移除。
@@ -60,6 +61,11 @@ pub(crate) fn prune_dead_subscriptions(state: &AppState, now: u64) -> Result<usi
         let mut guard = state.store.lock_ok();
         let before = guard.len();
         guard.retain(|sub| {
+            // 用户主动停用的订阅永不自动删除：停用本身就是「先留着、别动」的
+            // 明确表达，和自动刷新 / 定时健康检查跳过停用订阅的语义保持一致。
+            if !sub.health.enabled {
+                return true;
+            }
             // 当前仍有可用节点：保留。
             if sub.proxies.iter().any(|p| p.available == Some(true)) {
                 return true;
@@ -102,7 +108,8 @@ pub(crate) async fn prune_subscriptions(
 
 /// Return the top-N nodes by composite score as JSON. `n` comes from the query
 /// parameter and falls back to the configured `top_n` setting (0 = all nodes).
-/// Each item carries the same fields as /api/proxies plus a `score`.
+/// Each item carries `sub_id` / `sub_name` / `region` / `score`; unlike
+/// `/api/proxies` it omits `fingerprint` (read-only ranking, no per-node action).
 pub(crate) async fn nodes_top(
     State(state): State<AppState>,
     Query(q): Query<TopNQuery>,
@@ -149,23 +156,14 @@ pub(crate) async fn nodes_top(
         .into_iter()
         .take(take)
         .map(|r| {
-            let mut v = serde_json::to_value(r.p).unwrap_or(serde_json::Value::Null);
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("sub_id".into(), serde_json::Value::String(r.sub_id.into()));
-                obj.insert(
-                    "sub_name".into(),
-                    serde_json::Value::String(r.sub_name.into()),
-                );
-                obj.insert(
-                    "region".into(),
-                    serde_json::Value::String(r.p.effective_region()),
-                );
-                obj.insert(
-                    "score".into(),
-                    serde_json::to_value(r.score).unwrap_or(serde_json::Value::Null),
-                );
-            }
-            v
+            proxy_json_item(
+                r.p,
+                r.sub_id,
+                r.sub_name,
+                &r.p.effective_region(),
+                r.score,
+                false,
+            )
         })
         .collect();
     Json(items)
@@ -296,4 +294,76 @@ pub(crate) fn build_sub_content(
     };
 
     Ok((content, ct))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_state;
+    use crate::LockExt;
+    use subhub_core::{Proxy, ProxyType, Subscription};
+
+    fn subscription_with_node(name: &str, available: Option<bool>) -> Subscription {
+        let mut p = Proxy::new(name.into(), ProxyType::Ss, "1.2.3.4".into(), 8388);
+        p.password = Some("pw".into());
+        p.method = Some("aes-256-gcm".into());
+        p.available = available;
+        Subscription::new(name.into(), "pasted".into(), vec![p])
+    }
+
+    #[test]
+    fn prune_skips_disabled_subscriptions() {
+        let state = test_state();
+        let now = 10_000_000_000_000u64;
+        let old = 1_000_000_000_000u64; // far older than the threshold
+
+        let mut enabled_dead = subscription_with_node("enabled-dead", None);
+        enabled_dead.health.last_checked_at = Some(old);
+        let mut disabled_dead = subscription_with_node("disabled-dead", None);
+        disabled_dead.health.enabled = false;
+        disabled_dead.health.last_checked_at = Some(old);
+        let mut alive = subscription_with_node("alive", Some(true));
+        alive.health.last_checked_at = Some(old);
+
+        state
+            .store
+            .lock_ok()
+            .extend([enabled_dead, disabled_dead.clone(), alive]);
+        *state.remove_sub_after_days.lock_ok() = 7;
+
+        let removed = super::prune_dead_subscriptions(&state, now).unwrap();
+        assert_eq!(removed, 1, "只删除启用且长期无可用节点的订阅");
+
+        let guard = state.store.lock_ok();
+        assert!(
+            guard.iter().any(|s| s.name == "disabled-dead"),
+            "停用订阅必须保留"
+        );
+        assert!(
+            guard.iter().any(|s| s.name == "alive"),
+            "有可用节点必须保留"
+        );
+        assert!(!guard.iter().any(|s| s.name == "enabled-dead"));
+    }
+
+    #[test]
+    fn prune_is_noop_when_threshold_is_zero_or_timestamp_is_recent() {
+        let state = test_state();
+        let now = 10_000_000_000_000u64;
+        let mut dead = subscription_with_node("dead", None);
+        dead.health.last_checked_at = Some(now - 1_000);
+        state.store.lock_ok().push(dead);
+
+        assert_eq!(
+            super::prune_dead_subscriptions(&state, now).unwrap(),
+            0,
+            "0 天 = 关闭清理"
+        );
+
+        *state.remove_sub_after_days.lock_ok() = 7;
+        assert_eq!(
+            super::prune_dead_subscriptions(&state, now).unwrap(),
+            0,
+            "未满阈值不得删除"
+        );
+    }
 }

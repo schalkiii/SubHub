@@ -45,6 +45,53 @@ fn validate_engine_bin(value: &str) -> Result<Option<String>, String> {
     Ok(Some(canonical.to_string_lossy().to_string()))
 }
 
+/// Validate the listening address. It must be an IP literal (IPv4 or IPv6)
+/// **without** a port: the port comes from `SUBHUB_PORT` / the default 3005.
+/// Empty input means "leave unchanged".
+///
+/// Rejecting `localhost` / `127.0.0.1:3005` here is deliberate: those used to
+/// be persisted happily and then made `run_server` fall back to 0.0.0.0 at the
+/// next restart — a silent privacy downgrade.
+fn validate_bind_addr(value: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.parse::<std::net::IpAddr>().is_err() {
+        return Err(
+            "bind_addr 必须是 IP 字面量（如 0.0.0.0 / 127.0.0.1 / ::1），不能带端口或协议前缀"
+                .into(),
+        );
+    }
+    Ok(Some(value.to_string()))
+}
+
+/// Validate the "external host" used when building the shareable `/sub` URL.
+/// Accepts `host`, `host:port`, or a bracketed IPv6 literal; rejects scheme,
+/// path, query, userinfo and whitespace so the generated URL can't become
+/// `http://http://host:3005:3005/sub`.
+fn validate_external_host(value: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.contains("://")
+        || value.contains('/')
+        || value.contains('?')
+        || value.contains('#')
+        || value.contains('@')
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err("external_host 只填主机名或 IP（可带端口），不要带 http://、路径或参数".into());
+    }
+    let parsed = reqwest::Url::parse(&format!("http://{value}"))
+        .map_err(|_| "external_host 格式无效（示例：192.168.1.5 或 nas.example.com:3005）")?;
+    if parsed.host().is_none() || parsed.path() != "/" {
+        return Err("external_host 格式无效（示例：192.168.1.5 或 nas.example.com:3005）".into());
+    }
+    Ok(Some(value.to_string()))
+}
+
 /// Read global runtime settings.
 /// 构造当前全局设置的响应。供 GET /api/settings、配置导出等复用。
 pub(crate) fn build_settings_resp(state: &AppState) -> SettingsResp {
@@ -82,6 +129,16 @@ pub(crate) fn apply_settings(state: &AppState, req: SettingsReq) -> Result<Setti
         .as_deref()
         .map(validate_engine_bin)
         .transpose()?;
+    let validated_bind_addr = req
+        .bind_addr
+        .as_deref()
+        .map(validate_bind_addr)
+        .transpose()?;
+    let validated_external_host = req
+        .external_host
+        .as_deref()
+        .map(validate_external_host)
+        .transpose()?;
     let mut entries = Vec::new();
     if let Some(value) = req.use_proxy {
         entries.push(("use_proxy".into(), if value { "1" } else { "0" }.into()));
@@ -116,14 +173,14 @@ pub(crate) fn apply_settings(state: &AppState, req: SettingsReq) -> Result<Setti
     if let Some(value) = req.remove_sub_after_days {
         entries.push(("remove_sub_after_days".into(), value.min(3650).to_string()));
     }
-    if let Some(host) = &req.external_host {
-        entries.push(("external_host".into(), host.trim().to_string()));
+    if let Some(host) = &validated_external_host {
+        entries.push((
+            "external_host".into(),
+            host.as_deref().unwrap_or_default().into(),
+        ));
     }
-    if let Some(bind) = &req.bind_addr {
-        let bind = bind.trim();
-        if !bind.is_empty() {
-            entries.push(("bind_addr".into(), bind.to_string()));
-        }
+    if let Some(Some(bind)) = &validated_bind_addr {
+        entries.push(("bind_addr".into(), bind.clone()));
     }
     if let Some(user) = &req.github_user {
         entries.push(("github_user".into(), user.trim().to_string()));
@@ -160,15 +217,11 @@ pub(crate) fn apply_settings(state: &AppState, req: SettingsReq) -> Result<Setti
     if let Some(value) = req.remove_sub_after_days {
         *state.remove_sub_after_days.lock_ok() = value.min(3650);
     }
-    if let Some(host) = &req.external_host {
-        let value = host.trim();
-        *state.external_host.lock_ok() = (!value.is_empty()).then(|| value.to_string());
+    if let Some(host) = &validated_external_host {
+        *state.external_host.lock_ok() = host.clone();
     }
-    if let Some(bind) = &req.bind_addr {
-        let value = bind.trim();
-        if !value.is_empty() {
-            *state.bind_addr.lock_ok() = value.to_string();
-        }
+    if let Some(Some(bind)) = &validated_bind_addr {
+        *state.bind_addr.lock_ok() = bind.clone();
     }
     if let Some(user) = &req.github_user {
         let value = user.trim();
@@ -225,7 +278,7 @@ pub(crate) async fn import_settings(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_engine_bin;
+    use super::{validate_bind_addr, validate_engine_bin, validate_external_host};
 
     #[test]
     fn engine_bin_rejects_unc_and_directories() {
@@ -238,5 +291,40 @@ mod tests {
         let executable = std::env::current_exe().unwrap();
         let validated = validate_engine_bin(&executable.to_string_lossy()).unwrap();
         assert!(validated.is_some());
+    }
+
+    #[test]
+    fn bind_addr_accepts_ip_literals_only() {
+        assert_eq!(
+            validate_bind_addr(" 127.0.0.1 ").unwrap(),
+            Some("127.0.0.1".into())
+        );
+        assert_eq!(validate_bind_addr("::1").unwrap(), Some("::1".into()));
+        assert_eq!(
+            validate_bind_addr("0.0.0.0").unwrap(),
+            Some("0.0.0.0".into())
+        );
+        assert_eq!(validate_bind_addr("   ").unwrap(), None, "空 = 保持原值");
+        assert!(validate_bind_addr("localhost").is_err());
+        assert!(validate_bind_addr("127.0.0.1:3005").is_err());
+        assert!(validate_bind_addr("http://127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn external_host_rejects_scheme_path_and_userinfo() {
+        assert_eq!(
+            validate_external_host("192.168.1.5").unwrap(),
+            Some("192.168.1.5".into())
+        );
+        assert_eq!(
+            validate_external_host("nas.example.com:3005").unwrap(),
+            Some("nas.example.com:3005".into())
+        );
+        assert_eq!(validate_external_host("  ").unwrap(), None);
+        assert!(validate_external_host("http://192.168.1.5").is_err());
+        assert!(validate_external_host("192.168.1.5/sub").is_err());
+        assert!(validate_external_host("user@host").is_err());
+        assert!(validate_external_host("host name").is_err());
+        assert!(validate_external_host("host:99999").is_err());
     }
 }

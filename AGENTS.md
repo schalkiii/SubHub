@@ -50,6 +50,13 @@ Tauri v2 桌面壳。
   必须注册在全部路由之后，并由 `into_make_service_with_connect_info` 提供来源 IP。
 - **写库失败不能报成功**：用户写接口传播 500，SSE 不发 `Done`，后台只记录错误；
   多字段设置先在 SQLite 事务中全部提交，再更新内存。
+- **排序缺失值恒沉底**：列表与导出的延迟 / 带宽排序，未测值（`None` 或 NaN/Inf）
+  在升序和降序都必须排在最后；统一用 `core::ops::cmp_opt_u64_missing_last` /
+  `cmp_opt_f64_missing_last`，禁止对整体排序结果 `reverse()`。
+- **`bind_addr` 只接受 IP 字面量**（不带端口）；启动解析失败必须 fail-closed
+  回退 `127.0.0.1` 并打印错误，不要改回 `0.0.0.0`。
+- **自动清理订阅跳过停用项**：`health.enabled == false` 的订阅不得被
+  `remove_sub_after_days` 清理。
 - **proxy-test 只测公网目标**：拒绝回环、私网、保留地址和重定向，防止内网探测。
 
 ## 技术栈与目录

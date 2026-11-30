@@ -504,7 +504,7 @@ pub(crate) async fn run_speedtest_sse(
     .keep_alive(axum::response::sse::KeepAlive::default())
 }
 
-/// POST /api/subscriptions/:id/speedtest — speed-test every node of a single
+/// GET /api/subscriptions/:id/speedtest — speed-test every node of a single
 /// subscription in isolation, with the same live SSE progress stream as the
 /// global `/api/speedtest`. Lets the user re-test one bad subscription without
 /// touching the rest of the store. 404 when the id is unknown or has no nodes.

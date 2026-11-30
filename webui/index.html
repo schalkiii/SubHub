@@ -320,7 +320,7 @@
             <input id="external-host" type="text" placeholder="如 192.168.10.111（留空则用本机 IP）" style="flex:1; min-width:260px;" />
             <button class="btn" id="btn-save-external" type="button">保存</button>
             <span id="external-save-result" class="result"></span>
-            <span class="hint" style="margin:0">本机局域网 IP：<b id="lan-ip-hint">检测中…</b>。生成的订阅地址会用此外部地址，其他设备（同局域网 / 公网映射）即可直接拉取。服务器已监听 0.0.0.0，请确保防火墙放行 3005 端口。</span>
+            <span class="hint" style="margin:0">本机局域网 IP：<b id="lan-ip-hint">检测中…</b>。生成的订阅地址会用此外部地址，其他设备（同局域网 / 公网映射）即可直接拉取。服务器监听：<b id="bind-addr-hint">读取中…</b>；监听 0.0.0.0 时请确保防火墙放行端口。</span>
           </div>
         </div>
         <div class="panel">

@@ -104,10 +104,9 @@ impl SubscriptionHealth {
         // Promote to u64 before the multiply so a huge node count can't
         // overflow the intermediate (the audit flagged `healthy * 100` as a
         // potential usize overflow; at realistic sizes it can't happen, but
-        // the checked math is free and future-proof).
-        if self.node_count > 0
-            && (self.healthy_node_count as u64) * 100 / (self.node_count as u64) < 50
-        {
+        // the checked math is free and future-proof). `node_count == 0` already
+        // returned above, so no extra guard is needed here.
+        if (self.healthy_node_count as u64) * 100 / (self.node_count as u64) < 50 {
             return "degraded";
         }
         "healthy"

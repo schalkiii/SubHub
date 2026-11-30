@@ -102,6 +102,47 @@ pub fn region_fixup_for_export(proxies: &mut [Proxy]) {
     crate::export::ensure_unique_names(proxies);
 }
 
+/// Compare two optional latency numbers for sorting.
+///
+/// `None`（未测/无数据）在**任何方向**都排在最后：`desc` 只反转两个都有值的
+/// 节点之间的先后，不会把未测节点顶到前面。列表接口与导出算子共用本函数，
+/// 保证「延迟 ↑/↓」都不会让一个从未测过的节点排在已测节点之前。
+pub fn cmp_opt_u64_missing_last(a: Option<u64>, b: Option<u64>, desc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => {
+            if desc {
+                y.cmp(&x)
+            } else {
+                x.cmp(&y)
+            }
+        }
+    }
+}
+
+/// [`cmp_opt_u64_missing_last`] 的浮点版：非有限值（NaN/Inf）按「无数据」处理，
+/// 同样恒沉底，避免坏数据参与排序后位置不确定。
+pub fn cmp_opt_f64_missing_last(a: Option<f64>, b: Option<f64>, desc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let present = |v: Option<f64>| v.filter(|value| value.is_finite());
+    match (present(a), present(b)) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => {
+            let ord = x.partial_cmp(&y).unwrap_or(Ordering::Equal);
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+    }
+}
+
 /// Run the full pipeline on a copy of the input list.
 ///
 /// Returns `Err` (with a human-readable message) when a regex used in a filter
@@ -192,57 +233,28 @@ pub fn apply(proxies: &[Proxy], t: &Transform) -> Result<Vec<Proxy>, String> {
         };
         match s.key.as_str() {
             "latency" => out.sort_by(|a, b| {
-                avail_rank(a).cmp(&avail_rank(b)).then_with(|| {
-                    let av = a.latency_ms.unwrap_or(u64::MAX);
-                    let bv = b.latency_ms.unwrap_or(u64::MAX);
-                    if s.desc {
-                        bv.cmp(&av)
-                    } else {
-                        av.cmp(&bv)
-                    }
-                })
+                avail_rank(a)
+                    .cmp(&avail_rank(b))
+                    .then_with(|| cmp_opt_u64_missing_last(a.latency_ms, b.latency_ms, s.desc))
             }),
             "tcplat" => out.sort_by(|a, b| {
                 avail_rank(a).cmp(&avail_rank(b)).then_with(|| {
-                    let av = a.tcp_latency_ms.unwrap_or(u64::MAX);
-                    let bv = b.tcp_latency_ms.unwrap_or(u64::MAX);
-                    if s.desc {
-                        bv.cmp(&av)
-                    } else {
-                        av.cmp(&bv)
-                    }
+                    cmp_opt_u64_missing_last(a.tcp_latency_ms, b.tcp_latency_ms, s.desc)
                 })
             }),
             "httplat" => out.sort_by(|a, b| {
                 avail_rank(a).cmp(&avail_rank(b)).then_with(|| {
-                    let av = a.http_latency_ms.unwrap_or(u64::MAX);
-                    let bv = b.http_latency_ms.unwrap_or(u64::MAX);
-                    if s.desc {
-                        bv.cmp(&av)
-                    } else {
-                        av.cmp(&bv)
-                    }
+                    cmp_opt_u64_missing_last(a.http_latency_ms, b.http_latency_ms, s.desc)
                 })
             }),
             "speed" => out.sort_by(|a, b| {
-                // higher bandwidth is better -> `desc` (default) = fastest first
+                // higher bandwidth is better -> `desc` (default) = fastest first；
+                // 未测/非有限值恒沉底（与延迟键同一语义）。
                 let finite =
                     |proxy: &Proxy| proxy.download_speed_bps.filter(|value| value.is_finite());
-                let missing_rank = |proxy: &Proxy| u8::from(finite(proxy).is_none());
                 avail_rank(a)
                     .cmp(&avail_rank(b))
-                    .then_with(|| missing_rank(a).cmp(&missing_rank(b)))
-                    .then_with(|| {
-                        let av = finite(a).unwrap_or(0.0);
-                        let bv = finite(b).unwrap_or(0.0);
-                        if s.desc {
-                            // fastest first: b with the larger value ranks before a
-                            bv.partial_cmp(&av).unwrap_or(std::cmp::Ordering::Equal)
-                        } else {
-                            // slowest first
-                            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-                        }
-                    })
+                    .then_with(|| cmp_opt_f64_missing_last(finite(a), finite(b), s.desc))
             }),
             "type" => out.sort_by(|a, b| {
                 // `desc` 反转键序，但绝不反转「死节点沉底」——可用性优先是
@@ -1264,5 +1276,97 @@ mod tests {
         .unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].name, "HK-Alpha");
+    }
+
+    #[test]
+    fn missing_latency_sinks_last_in_both_sort_directions() {
+        use super::cmp_opt_u64_missing_last;
+        use std::cmp::Ordering;
+        assert_eq!(
+            cmp_opt_u64_missing_last(None, Some(10), false),
+            Ordering::Greater,
+            "升序：未测沉底"
+        );
+        assert_eq!(
+            cmp_opt_u64_missing_last(None, Some(10), true),
+            Ordering::Greater,
+            "降序：未测仍沉底（不得被 reverse 翻到前面）"
+        );
+        assert_eq!(
+            cmp_opt_u64_missing_last(Some(200), Some(10), true),
+            Ordering::Less,
+            "降序：200 排在 10 前"
+        );
+        assert_eq!(cmp_opt_u64_missing_last(None, None, true), Ordering::Equal);
+    }
+
+    #[test]
+    fn missing_bandwidth_and_nan_sink_last_in_both_directions() {
+        use super::cmp_opt_f64_missing_last;
+        use std::cmp::Ordering;
+        assert_eq!(
+            cmp_opt_f64_missing_last(None, Some(1.0), true),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_opt_f64_missing_last(Some(f64::NAN), Some(1.0), true),
+            Ordering::Greater,
+            "NaN 按无数据处理"
+        );
+        assert_eq!(
+            cmp_opt_f64_missing_last(Some(f64::INFINITY), Some(1.0), true),
+            Ordering::Greater,
+            "Inf 也按无数据处理"
+        );
+        assert_eq!(
+            cmp_opt_f64_missing_last(Some(1.0), Some(2.0), false),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn export_sort_keeps_untested_nodes_last_when_descending() {
+        let mut slow = node("slow", "1.1.1.1", 1);
+        slow.latency_ms = Some(300);
+        let mut fast = node("fast", "2.2.2.2", 2);
+        fast.latency_ms = Some(50);
+        let untested = node("untested", "3.3.3.3", 3);
+        let out = apply(
+            &[slow, fast, untested],
+            &Transform {
+                sort: Some(SortBy {
+                    key: "latency".into(),
+                    desc: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let names: Vec<&str> = out.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["slow", "fast", "untested"]);
+    }
+
+    #[test]
+    fn export_sort_keeps_unmeasured_bandwidth_last_when_ascending() {
+        let mut slow = node("slow", "1.1.1.1", 1);
+        slow.download_speed_bps = Some(1.0);
+        slow.bandwidth_measured = true;
+        let mut fast = node("fast", "2.2.2.2", 2);
+        fast.download_speed_bps = Some(9.0);
+        fast.bandwidth_measured = true;
+        let untested = node("untested", "3.3.3.3", 3);
+        let out = apply(
+            &[fast, slow, untested],
+            &Transform {
+                sort: Some(SortBy {
+                    key: "speed".into(),
+                    desc: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let names: Vec<&str> = out.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["slow", "fast", "untested"]);
     }
 }

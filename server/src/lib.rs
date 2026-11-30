@@ -1659,9 +1659,30 @@ pub(crate) fn resolve_top_n(param: Option<u64>, global: u64) -> Option<u64> {
     }
 }
 
+/// Resolve the persisted bind address into a `SocketAddr`.
+///
+/// The setting stores an IP literal without a port (validated on save); the
+/// port always comes from `SUBHUB_PORT`. Splitting it this way also fixes IPv6:
+/// the old `format!("{bind}:{port}")` approach produced `::1:3005`, which is not
+/// a valid `SocketAddr` (and silently degraded to 0.0.0.0).
+pub(crate) fn resolve_bind_addr(bind: &str, port: u16) -> Result<SocketAddr, String> {
+    let value = bind.trim();
+    let ip: IpAddr = value.parse().map_err(|_| {
+        format!("bind_addr 不是合法的 IP 字面量（不能带端口或协议前缀）：{value:?}")
+    })?;
+    Ok(SocketAddr::new(ip, port))
+}
+
 fn sub_name_from_url(url: &str) -> String {
     let u = url.trim();
-
+    // 优先走 URL 解析：手工按 `//`、`/`、`:` 切分会被 userinfo（user:pass@host）
+    // 和 IPv6 字面量（[::1]:3005）带偏，得到 "user" / "[" 这类无意义默认名。
+    if let Ok(parsed) = reqwest::Url::parse(u) {
+        if let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) {
+            return host.to_string();
+        }
+    }
+    // 解析失败时保留旧的宽松回退（例如没有 scheme 的裸主机）。
     let host = u
         .split("//")
         .nth(1)
@@ -2332,11 +2353,19 @@ pub async fn run_server() -> bool {
         .and_then(|s| s.parse().ok())
         .unwrap_or(3005);
 
-    // 监听地址：默认 0.0.0.0（允许局域网 / 公网其他设备访问 /sub）；
-    // 可用 SUBHUB_BIND 或「设置」页设为 127.0.0.1 仅本机。解析失败回退 0.0.0.0。
-    let addr: SocketAddr = format!("{bind_addr_str}:{port}")
-        .parse()
-        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], port)));
+    // 监听地址：默认 0.0.0.0（允许局域网 / 公网其他设备访问 /sub）。
+    // 可用 SUBHUB_BIND 提供默认值，或通过设置 API 写入持久化值（仅接受 IP 字面量）。
+    // 解析失败时 **fail-closed 回退 127.0.0.1**：用户若本想只开本机，绝不能因为
+    // 写错格式（如 "127.0.0.1:3005" / "localhost"）而被静默放大成 0.0.0.0。
+    let addr = match resolve_bind_addr(&bind_addr_str, port) {
+        Ok(addr) => addr,
+        Err(error) => {
+            eprintln!(
+                "[bind] {error}；已回退 127.0.0.1:{port}（仅本机可访问）。请把 bind_addr 改成 IP 字面量，如 0.0.0.0 或 127.0.0.1"
+            );
+            SocketAddr::from(([127, 0, 0, 1], port))
+        }
+    };
 
     println!("SubHub server listening on http://{addr} (bind: {bind_addr_str})");
 
@@ -2357,8 +2386,44 @@ pub async fn run_server() -> bool {
     true
 }
 
+/// Minimal in-memory `AppState` for unit tests across the crate.
+#[cfg(test)]
+pub(crate) fn test_state() -> AppState {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use subhub_core::Subscription;
+
+    AppState {
+        store: Arc::new(Mutex::new(vec![Subscription::new(
+            "s".to_string(),
+            "pasted".to_string(),
+            vec![],
+        )])),
+        history: Arc::new(Mutex::new(VecDeque::new())),
+        db: None,
+        use_proxy: Arc::new(Mutex::new(false)),
+        auto_refresh_sec: Arc::new(Mutex::new(0)),
+        node_health_check_sec: Arc::new(Mutex::new(0)),
+        default_fetch_proxy: Arc::new(Mutex::new(None)),
+        top_n: Arc::new(Mutex::new(0)),
+        engine_bin: Arc::new(Mutex::new(None)),
+        remove_after_fails: Arc::new(Mutex::new(0)),
+        bind_addr: Arc::new(Mutex::new("127.0.0.1".to_string())),
+        external_host: Arc::new(Mutex::new(None)),
+        github_user: Arc::new(Mutex::new(None)),
+        github_token: Arc::new(Mutex::new(None)),
+        gist_id: Arc::new(Mutex::new(None)),
+        gist_lock: Arc::new(tokio::sync::Mutex::new(())),
+        remove_sub_after_days: Arc::new(Mutex::new(0)),
+        lan_ip: None,
+        persist_lock: Arc::new(Mutex::new(())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::test_state;
     use crate::LockExt;
     use base64::Engine;
     use subhub_core::{Proxy, ProxyType};
@@ -2582,39 +2647,6 @@ mod tests {
         assert_eq!(super::redact_url("not a url"), "not a url");
         // '@' but no scheme separator: fall through untouched (minus query)
         assert_eq!(super::redact_url("user@host"), "user@host");
-    }
-
-    fn test_state() -> super::AppState {
-        use std::collections::VecDeque;
-        use std::sync::Arc;
-        use std::sync::Mutex;
-        use subhub_core::Subscription;
-
-        super::AppState {
-            store: Arc::new(Mutex::new(vec![Subscription::new(
-                "s".to_string(),
-                "pasted".to_string(),
-                vec![],
-            )])),
-            history: Arc::new(Mutex::new(VecDeque::new())),
-            db: None,
-            use_proxy: Arc::new(Mutex::new(false)),
-            auto_refresh_sec: Arc::new(Mutex::new(0)),
-            node_health_check_sec: Arc::new(Mutex::new(0)),
-            default_fetch_proxy: Arc::new(Mutex::new(None)),
-            top_n: Arc::new(Mutex::new(0)),
-            engine_bin: Arc::new(Mutex::new(None)),
-            remove_after_fails: Arc::new(Mutex::new(0)),
-            bind_addr: Arc::new(Mutex::new("127.0.0.1".to_string())),
-            external_host: Arc::new(Mutex::new(None)),
-            github_user: Arc::new(Mutex::new(None)),
-            github_token: Arc::new(Mutex::new(None)),
-            gist_id: Arc::new(Mutex::new(None)),
-            gist_lock: Arc::new(tokio::sync::Mutex::new(())),
-            remove_sub_after_days: Arc::new(Mutex::new(0)),
-            lan_ip: None,
-            persist_lock: Arc::new(Mutex::new(())),
-        }
     }
 
     #[tokio::test]
@@ -2897,8 +2929,9 @@ mod tests {
 
     #[test]
     fn tcp_only_health_check_preserves_engine_verdict() {
-        // 已配置引擎时，定时健康检查只跑 TCP：TCP 成功不得把未测节点
-        // （None）判成不可用，也不得累加失败计数；只有 TCP 失败才降级。
+        // 已配置引擎时，定时健康检查只跑 TCP：
+        // - TCP 成功不得把未测节点（None）改成可用（Some(true)），也不得累加失败计数；
+        // - 只有 TCP 失败才降级为不可用（Some(false)）并累加一次失败。
         use subhub_core::speedtest::SpeedTestResult;
 
         let state = test_state();
@@ -2984,6 +3017,32 @@ mod tests {
         assert!(!super::parse_desc(&Some("0".into())));
         assert!(!super::parse_desc(&Some("false".into())));
         assert!(!super::parse_desc(&None));
+    }
+
+    #[test]
+    fn resolve_bind_addr_handles_ipv4_ipv6_and_rejects_bad_input() {
+        let v4 = super::resolve_bind_addr("127.0.0.1", 3005).unwrap();
+        assert_eq!(v4.to_string(), "127.0.0.1:3005");
+        let v6 = super::resolve_bind_addr(" ::1 ", 3005).unwrap();
+        assert_eq!(v6.to_string(), "[::1]:3005");
+        assert!(super::resolve_bind_addr("localhost", 3005).is_err());
+        assert!(super::resolve_bind_addr("127.0.0.1:3005", 3005).is_err());
+        assert!(super::resolve_bind_addr("0.0.0.0", 3005).is_ok());
+    }
+
+    #[test]
+    fn sub_name_from_url_ignores_userinfo_and_ipv6_brackets() {
+        assert_eq!(
+            super::sub_name_from_url("https://user:pass@example.com/sub?token=x"),
+            "example.com"
+        );
+        assert_eq!(super::sub_name_from_url("http://[::1]:3005/sub"), "[::1]");
+        assert_eq!(
+            super::sub_name_from_url("https://sub.example.com:8443/api"),
+            "sub.example.com"
+        );
+        assert_eq!(super::sub_name_from_url("not a url"), "not a url");
+        assert_eq!(super::sub_name_from_url("   "), "订阅");
     }
 
     #[test]

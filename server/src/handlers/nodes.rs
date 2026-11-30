@@ -104,6 +104,57 @@ pub(crate) fn score_proxy(p: &Proxy) -> f64 {
     subhub_core::score_proxy(p)
 }
 
+/// Build the JSON object for one node together with the subscription metadata
+/// shared by `/api/proxies` and `/api/nodes/top`.
+///
+/// Keeping this in one place means the two endpoints can never drift on
+/// `sub_id` / `sub_name` / `region` / `score` (they previously duplicated the
+/// same 20-line block). `fingerprint` is attached only for endpoints that let
+/// the client target a single node; Top-N keeps its historical shape.
+pub(crate) fn proxy_json_item(
+    p: &Proxy,
+    sub_id: &str,
+    sub_name: &str,
+    region: &str,
+    score: f64,
+    with_fingerprint: bool,
+) -> serde_json::Value {
+    let mut v = serde_json::to_value(p).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("sub_id".into(), serde_json::Value::String(sub_id.into()));
+        obj.insert(
+            "sub_name".into(),
+            serde_json::Value::String(sub_name.into()),
+        );
+        if with_fingerprint {
+            obj.insert(
+                "fingerprint".into(),
+                serde_json::Value::String(p.fingerprint()),
+            );
+        }
+        obj.insert("region".into(), serde_json::Value::String(region.into()));
+        obj.insert(
+            "score".into(),
+            serde_json::to_value(score).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    v
+}
+
+/// Clamp/normalize pagination and return the half-open slice bounds.
+///
+/// `page` is user input: anything below 1 is treated as 1, `page_size` is
+/// clamped to 1..=500, and the offset uses saturating math so a hostile
+/// `page=usize::MAX` yields an empty page instead of an overflow panic
+/// (debug builds) or a wrapped offset (release builds).
+pub(crate) fn page_bounds(total: usize, page: usize, page_size: usize) -> (usize, usize) {
+    let page = page.max(1);
+    let page_size = page_size.clamp(1, 500);
+    let start = (page - 1).saturating_mul(page_size);
+    let end = start.saturating_add(page_size).min(total);
+    (start.min(total), end)
+}
+
 pub(crate) async fn list_proxies(
     State(state): State<AppState>,
 
@@ -174,23 +225,14 @@ pub(crate) async fn list_proxies(
         }
     }
 
-    /// 未测（None）在可用节点里排最后，与其它排序键保持一致。
-    fn untested_last(a: Option<u64>, b: Option<u64>) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        match (a, b) {
-            (None, None) => Ordering::Equal,
-            (None, Some(_)) => Ordering::Greater,
-            (Some(_), None) => Ordering::Less,
-            (Some(x), Some(y)) => x.cmp(&y),
-        }
-    }
-
     // Global sort applied BEFORE pagination so the first page always reflects
     // the chosen order across ALL nodes — not just the current page's 50.
     // Availability dominates: a dead node (available === false) always sinks to
     // the bottom regardless of the chosen column (mirrors the old client-side
-    // rule, now done server-side on the full dataset). The `desc` reversal
-    // applies to the column only, never to this availability sink.
+    // rule, now done server-side on the full dataset). Missing values (untested
+    // latency / unmeasured bandwidth) sink to the bottom in BOTH directions:
+    // `desc` only reverses the relative order of two present values, so
+    // "latency ↓" never lifts an untested node above a measured one.
     let sort_key = q.sort.clone().unwrap_or_else(|| "name".to_string());
     let sort_desc = parse_desc(&q.desc);
     rows.sort_by(|a, b| {
@@ -203,26 +245,38 @@ pub(crate) async fn list_proxies(
                 std::cmp::Ordering::Less
             };
         }
-        let ord = match sort_key.as_str() {
-            "score" => a
-                .score
-                .partial_cmp(&b.score)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            "speed" => {
-                a.p.download_speed_bps
-                    .unwrap_or(f64::MIN)
-                    .partial_cmp(&b.p.download_speed_bps.unwrap_or(f64::MIN))
-                    .unwrap_or(std::cmp::Ordering::Equal)
+        match sort_key.as_str() {
+            "score" => {
+                subhub_core::ops::cmp_opt_f64_missing_last(Some(a.score), Some(b.score), sort_desc)
             }
-            "latency" => untested_last(a.p.latency_ms, b.p.latency_ms),
-            "tcplat" => untested_last(a.p.tcp_latency_ms, b.p.tcp_latency_ms),
-            "httplat" => untested_last(a.p.http_latency_ms, b.p.http_latency_ms),
-            _ => a.p.name.cmp(&b.p.name),
-        };
-        if sort_desc {
-            ord.reverse()
-        } else {
-            ord
+            "speed" => subhub_core::ops::cmp_opt_f64_missing_last(
+                a.p.download_speed_bps,
+                b.p.download_speed_bps,
+                sort_desc,
+            ),
+            "latency" => subhub_core::ops::cmp_opt_u64_missing_last(
+                a.p.latency_ms,
+                b.p.latency_ms,
+                sort_desc,
+            ),
+            "tcplat" => subhub_core::ops::cmp_opt_u64_missing_last(
+                a.p.tcp_latency_ms,
+                b.p.tcp_latency_ms,
+                sort_desc,
+            ),
+            "httplat" => subhub_core::ops::cmp_opt_u64_missing_last(
+                a.p.http_latency_ms,
+                b.p.http_latency_ms,
+                sort_desc,
+            ),
+            _ => {
+                let ord = a.p.name.cmp(&b.p.name);
+                if sort_desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }
         }
     });
 
@@ -232,48 +286,15 @@ pub(crate) async fn list_proxies(
 
     let page_size = q.page_size.unwrap_or(50).clamp(1, 500);
 
-    let start = (page - 1) * page_size;
-
-    let end = (start + page_size).min(total);
+    let (start, end) = page_bounds(total, page, page_size);
 
     // 只序列化真正返回的那一页。
     let mut items: Vec<serde_json::Value> = Vec::new();
     if start < total {
         for r in &rows[start..end] {
-            let mut v = serde_json::to_value(r.p).unwrap_or(serde_json::Value::Null);
-
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("sub_id".into(), serde_json::Value::String(r.sub_id.into()));
-
-                obj.insert(
-                    "sub_name".into(),
-                    serde_json::Value::String(r.sub_name.into()),
-                );
-
-                // Stable per-node identity (`Proxy::fingerprint`) so the WebUI
-                // can target a single node for deletion without relying on a
-                // name that the user might rename.
-                obj.insert(
-                    "fingerprint".into(),
-                    serde_json::Value::String(r.p.fingerprint()),
-                );
-
-                // `region` is a computed method on `Proxy`, not a serialized
-                // field. Surface the *effective* region (measured outbound
-                // country first, then name inference) so API consumers see the
-                // same value as the list column/filter and dashboard.
-                obj.insert("region".into(), serde_json::Value::String(r.region.clone()));
-
-                // Composite score (0-100): lower latency + higher bandwidth +
-                // availability + unlock coverage. Attached so the WebUI can sort
-                // and filter, and the server can export the top-N.
-                obj.insert(
-                    "score".into(),
-                    serde_json::to_value(r.score).unwrap_or(serde_json::Value::Null),
-                );
-            }
-
-            items.push(v);
+            items.push(proxy_json_item(
+                r.p, r.sub_id, r.sub_name, &r.region, r.score, true,
+            ));
         }
     }
 
@@ -288,52 +309,60 @@ pub(crate) async fn list_proxies(
     })
 }
 
-pub(crate) async fn dashboard(State(state): State<AppState>) -> Json<DashboardResp> {
-    let guard = state.store.lock_ok();
+/// Aggregated dashboard numbers for one snapshot of nodes.
+#[derive(Default)]
+pub(crate) struct DashboardStats {
+    pub by_type: HashMap<String, usize>,
+    pub by_region: HashMap<String, usize>,
+    pub available: usize,
+    pub unavailable: usize,
+    pub untested: usize,
+    pub avg_latency_ms: Option<u64>,
+    pub best_latency_ms: Option<u64>,
+    pub avg_bandwidth_bps: Option<f64>,
+    pub best_bandwidth_bps: Option<f64>,
+    pub avg_http_latency_ms: Option<u64>,
+    pub best_http_latency_ms: Option<u64>,
+}
 
-    // 只读汇总走借用版，避免每次轮询深拷贝整库节点。
-    let all = flatten_dedup_refs(&guard, None);
-
-    let mut by_type: HashMap<String, usize> = HashMap::new();
-
-    let mut by_region: HashMap<String, usize> = HashMap::new();
-
-    let mut available = 0usize;
-
-    let mut unavailable = 0usize;
-
-    let mut untested = 0usize;
+/// Compute the dashboard aggregates.
+///
+/// Latency / HTTP-latency / bandwidth only consider nodes that are not known
+/// dead (`available != Some(false)`), matching `SubscriptionHealth::recompute`.
+/// Incremental refresh and backup import can leave a dead node carrying last
+/// round's 10 ms; letting it participate makes "best latency" point at a node
+/// the UI simultaneously shows as unavailable.
+pub(crate) fn dashboard_stats(all: &[&Proxy]) -> DashboardStats {
+    let mut s = DashboardStats::default();
 
     let mut lat_sum = 0u64;
 
     let mut lat_n = 0u64;
 
-    let mut best: Option<u64> = None;
+    let mut http_lat_sum = 0u64;
+
+    let mut http_lat_n = 0u64;
 
     let mut bw_sum = 0f64;
 
     let mut bw_n = 0u64;
 
-    let mut best_bw: Option<f64> = None;
-
-    let mut http_lat_sum = 0u64;
-
-    let mut http_lat_n = 0u64;
-
-    let mut best_http: Option<u64> = None;
-
-    for p in &all {
-        *by_type.entry(p.type_.as_str().to_string()).or_insert(0) += 1;
+    for p in all {
+        *s.by_type.entry(p.type_.as_str().to_string()).or_insert(0) += 1;
 
         // 与节点列表「地区」列保持一致：优先实测出口地区，回退名字猜测
-        *by_region.entry(p.effective_region()).or_insert(0) += 1;
+        *s.by_region.entry(p.effective_region()).or_insert(0) += 1;
 
         match p.available {
-            Some(true) => available += 1,
+            Some(true) => s.available += 1,
 
-            Some(false) => unavailable += 1,
+            Some(false) => s.unavailable += 1,
 
-            None => untested += 1,
+            None => s.untested += 1,
+        }
+
+        if p.available == Some(false) {
+            continue;
         }
 
         if let Some(ms) = p.latency_ms {
@@ -341,7 +370,7 @@ pub(crate) async fn dashboard(State(state): State<AppState>) -> Json<DashboardRe
 
             lat_n += 1;
 
-            best = Some(best.map_or(ms, |b| b.min(ms)));
+            s.best_latency_ms = Some(s.best_latency_ms.map_or(ms, |b| b.min(ms)));
         }
 
         // HTTP 延迟统计：仅纳入经代理实测到 Google 204 的节点（http_latency_ms 有值）。
@@ -350,7 +379,7 @@ pub(crate) async fn dashboard(State(state): State<AppState>) -> Json<DashboardRe
 
             http_lat_n += 1;
 
-            best_http = Some(best_http.map_or(ms, |b| b.min(ms)));
+            s.best_http_latency_ms = Some(s.best_http_latency_ms.map_or(ms, |b| b.min(ms)));
         }
 
         // 带宽统计：仅纳入「已实测（真实引擎）或 TCP 估算」且有数值的节点。
@@ -361,50 +390,60 @@ pub(crate) async fn dashboard(State(state): State<AppState>) -> Json<DashboardRe
 
                 bw_n += 1;
 
-                best_bw = Some(best_bw.map_or(b, |x| x.max(b)));
+                s.best_bandwidth_bps = Some(s.best_bandwidth_bps.map_or(b, |x| x.max(b)));
             }
         }
     }
 
-    let per_sub = guard.iter().map(sub_to_summary).collect();
+    s.avg_latency_ms = lat_sum.checked_div(lat_n);
 
-    let avg_latency_ms = lat_sum.checked_div(lat_n);
+    // 除零时 checked_div 返回 None，等价于「无实测节点」。
+    s.avg_http_latency_ms = http_lat_sum.checked_div(http_lat_n);
 
-    let avg_bandwidth_bps = if bw_n > 0 {
+    s.avg_bandwidth_bps = if bw_n > 0 {
         Some(bw_sum / bw_n as f64)
     } else {
         None
     };
 
-    // 除零时 checked_div 返回 None，等价于「无实测节点」。
-    let avg_http_latency_ms = http_lat_sum.checked_div(http_lat_n);
+    s
+}
+
+pub(crate) async fn dashboard(State(state): State<AppState>) -> Json<DashboardResp> {
+    let guard = state.store.lock_ok();
+
+    // 只读汇总走借用版，避免每次轮询深拷贝整库节点。
+    let all = flatten_dedup_refs(&guard, None);
+    let stats = dashboard_stats(&all);
+
+    let per_sub = guard.iter().map(sub_to_summary).collect();
 
     let resp = DashboardResp {
         total: all.len(),
 
-        by_type,
+        by_type: stats.by_type,
 
-        by_region,
+        by_region: stats.by_region,
 
         subscriptions: guard.len(),
 
-        available,
+        available: stats.available,
 
-        unavailable,
+        unavailable: stats.unavailable,
 
-        untested,
+        untested: stats.untested,
 
-        avg_latency_ms,
+        avg_latency_ms: stats.avg_latency_ms,
 
-        best_latency_ms: best,
+        best_latency_ms: stats.best_latency_ms,
 
-        avg_bandwidth_bps,
+        avg_bandwidth_bps: stats.avg_bandwidth_bps,
 
-        best_bandwidth_bps: best_bw,
+        best_bandwidth_bps: stats.best_bandwidth_bps,
 
-        avg_http_latency_ms,
+        avg_http_latency_ms: stats.avg_http_latency_ms,
 
-        best_http_latency_ms: best_http,
+        best_http_latency_ms: stats.best_http_latency_ms,
 
         per_sub,
     };
@@ -451,4 +490,61 @@ pub(crate) async fn trends(State(state): State<AppState>) -> Json<Vec<TrendPoint
     let h = state.history.lock_ok();
 
     Json(h.iter().cloned().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dashboard_stats, page_bounds};
+    use subhub_core::ProxyType;
+
+    fn node(name: &str, server: &str) -> subhub_core::Proxy {
+        let mut p = subhub_core::Proxy::new(name.into(), ProxyType::Ss, server.into(), 8388);
+        p.password = Some("pw".into());
+        p.method = Some("aes-256-gcm".into());
+        p
+    }
+
+    #[test]
+    fn page_bounds_handles_zero_and_overflowing_page() {
+        assert_eq!(page_bounds(10, 0, 3), (0, 3), "page=0 按第 1 页");
+        assert_eq!(page_bounds(10, 4, 3), (9, 10), "最后一页夹到 total");
+        assert_eq!(
+            page_bounds(10, usize::MAX, 50),
+            (10, 10),
+            "超大 page 返回空页"
+        );
+        assert_eq!(page_bounds(10, 1, 0), (0, 1), "page_size 下限 1");
+        assert_eq!(page_bounds(10, 1, 9999), (0, 10), "page_size 上限 500");
+    }
+
+    #[test]
+    fn dashboard_stats_ignore_dead_nodes_for_latency_and_bandwidth() {
+        let mut dead = node("dead", "1.1.1.1");
+        dead.available = Some(false);
+        dead.latency_ms = Some(10);
+        dead.http_latency_ms = Some(10);
+        dead.download_speed_bps = Some(999.0);
+        dead.bandwidth_measured = true;
+
+        let mut alive = node("alive", "2.2.2.2");
+        alive.available = Some(true);
+        alive.latency_ms = Some(120);
+        alive.http_latency_ms = Some(200);
+        alive.download_speed_bps = Some(5.0);
+        alive.bandwidth_measured = true;
+
+        let untested = node("untested", "3.3.3.3");
+
+        let all = vec![&dead, &alive, &untested];
+        let stats = dashboard_stats(&all);
+
+        assert_eq!(stats.available, 1);
+        assert_eq!(stats.unavailable, 1);
+        assert_eq!(stats.untested, 1);
+        assert_eq!(stats.best_latency_ms, Some(120), "死节点延迟不得参与最佳值");
+        assert_eq!(stats.avg_latency_ms, Some(120));
+        assert_eq!(stats.best_http_latency_ms, Some(200));
+        assert_eq!(stats.best_bandwidth_bps, Some(5.0));
+        assert_eq!(stats.avg_bandwidth_bps, Some(5.0));
+    }
 }

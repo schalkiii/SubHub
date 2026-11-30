@@ -433,9 +433,21 @@ Releases：<https://github.com/schalkiii/SubHub/releases>。`v0.2.0`
   / 留空则关闭，非零最小 60 秒。节点健康定时重测同样如此。
 - **测速引擎**：外部引擎二进制路径，等价于
   `SUBHUB_ENGINE_BIN`；留空则仅做 TCP 连通性延迟。
-- **自动移除**：连续不可用达到该阈值的节点在测速 / 刷新后自动熔断清理（见坏节点熔断清理）。
+- **自动移除**：连续不可用达到该阈值的节点在测速 / 刷新后自动熔断清理
+  （见坏节点熔断清理）；另有「连续 N 天无可用节点则删除订阅」阈值，0 = 关闭。
+  **用户主动停用的订阅不会被此项清理**（停用即「先留着」）。
+- **监听地址**：`bind_addr` 只接受 IP 字面量（`0.0.0.0` / `127.0.0.1` /
+  `::1`），不能带端口或 `http://`；端口由 `SUBHUB_PORT`（默认 3005）决定，
+  改后需重启。默认 `0.0.0.0`（允许局域网 / 公网拉取 `/sub`）；设为
+  `127.0.0.1` 时仅本机可访问。启动时若值非法会 fail-closed 回退
+  `127.0.0.1` 并打印错误。**桌面端窗口固定访问 `127.0.0.1`：把监听地址设成
+  某个具体网卡 IP（如 `192.168.1.5`）会导致窗口打不开，请用 `0.0.0.0`
+  或 `127.0.0.1`。**
+- **外部访问地址**：`external_host` 只填 `host` 或 `host:port`（IPv6 用
+  `[::1]` 形式），不要带 `http://`、路径或参数；用于生成分享订阅网址，
+  留空则回退本机局域网 IP。
 
-所有设置经 `POST /api/settings` 持久化到 `meta` 表，重启不丢。
+所有设置经 `POST /api/settings` 持久化到 `meta` 表，重启不丢（`bind_addr` 重启后生效，其余即时生效）。
 
 ## 算子转换（Transform）是什么、怎么用
 
@@ -770,143 +782,11 @@ Verge 等按名字匹配地区的客户端就不会把它们归进「其他」�
   对不存在的 id 返回 404（不再静默 200
   no-op），调用方可区分「真删除」与「无此订阅」。
 
-## 代码审计记录（Round G，分模块逐条核对）
+## 历史审计记录
 
-对 `model / parse / export / ops / speedtest / server`
-做了逐模块审计，逐条核对并修复。完整审计表（含「已确认无需改 / 审查判定保留 / 本次修复」三态结论）见
-[`docs/competitive-analysis-and-plan.md`
-§9](docs/competitive-analysis-and-plan.md)。本轮**新增修复**：
-
-- **model.rs**：`status()` 整数溢出（提升 u64 + `node_count>0`
-  守卫）；`region()` 不再把 `russia` 误判成
-  `us`（2 字母国家码按整词 token 匹配）。
-- **parse.rs**：`parse_ss` 增加 SIP002 合法性守卫（解出非空 `method`
-  才认定 SIP002，否则回退整段 base64）；补充 sing-box
-  `transport`（ws/grpc/h2）解析。
-- **export.rs**：`v2ray` 导出跳过不支持类型（不再生成 `freedom`/`direct`
-  兜底 outbound）。
-- **ops.rs**：`apply()` 预先编译过滤器正则（不再每节点 `Regex::new`）；重命名
-  `\$`→`$$` 正确输出字面 `$`（补单测）。
-- **server/lib.rs**：`geo_detect` / `unlock_detect` 由 O(N²) 反查改为 O(N) 的
-  `fingerprint→值` HashMap。
-- **server/engine.rs**：`mixed-port` 配置由 `\n\` 续行改为 `writeln!` 拼接，消除
-  `multi_line_directives` 警告。
-- **非审计项**：修复 `db.rs`/`engine.rs`
-  的非法 UTF-8 与乱码注释、双重 CR；按「仅改显示名」决策把误改的 `subhub*`
-  内部标识全部回退为 `subhub*`/`SUBHUB_*`/`subhub.db`。
-
-**验证**：`cargo clippy --release -p subhub-core -p subhub-server`
-**0 警告**；`cargo test -p subhub-core --lib` 3 测试通过；`docs/test_subhub.py`
-端到端 **ALL CHECKS PASSED**。
-
-## 代码审计记录（Round Q，双代理全面复查）
-
-对后端 Rust（core + server）与前端/脚本（webui +
-docs）分别做独立审查，逐条核对源码真伪后实施修复：
-
-- **B1 `redact_url`
-  越界 panic（严重）**：旧实现用全串偏移去索引子串，`https://a@b`
-  这类「scheme 比 userinfo 长」的 URL 直接 panic 并毒化 store
-  mutex，导致后续所有请求 500。改用
-  `split_once('@')`（无偏移、不可能 panic），并补回归单测。
-- **B2 Mutex 毒化恢复**：全部 `lock().unwrap()`（约 60 处）替换为 poison 容忍的
-  `lock_ok()` 扩展 trait——一次 panic 不再永久打死整个服务；`core/speedtest.rs`
-  工作线程同样处理。
-- **B3 幽灵节点**：订阅正文里无 `user:pass@` 的裸 `http(s)://host:port`
-  行（更新链接 / 规则 URL）不再被解析成不可用的 Http 节点；带 userinfo 的真实 http 代理不受影响。
-- **B4 SSRF 防护**：`fetch_subscription_text`
-  增加 scheme 白名单（仅 http/https），`file://` 等一律前置拒绝。
-- **B6 评分单一真相源**：`score_proxy` 移入
-  `subhub_core`（`core/src/score.rs`），server 侧改为薄包装；`ops::apply`
-  排序新增 `score` 分支（此前静默回退按名称排），UI 排序 /
-  Top-N 导出 / 算子管道三方评分从此不可能不一致。
-- **B8 base64 解析深度上限**：`parse_subscription`
-  递归解 base64 增加深度（3 层）与解码体积（16 MiB）上限，防构造输入递归炸栈。
-- **前端 F1/F4/F5/F6**：节点列表加载失败在表格内显示错误（不再静默空白）；总数缩小后页码自动夹取到末页；仪表盘条形图 label
-  HTML 转义（防节点名注入 XSS）；全局 Top-N 保存增加成功 / 失败反馈（不再静默失败）。
-- **重复添加 URL 幂等合并（端到端测试新抓出）**：`POST /api/subscriptions`
-  重复添加同一 URL 此前会产生重复订阅条目；现改为按 `source`
-  就地更新（refresh 语义，`incremental_update`
-  保留存活节点已测健康数据；拉取失败时保留旧节点列表），与 `/api/import`
-  的合并行为一致。
-- **脚本修复**：`docs/test_subhub.py`
-  speedtest 断言改为对象形状（`{results, removed, threshold}`），并新增跨页全局排序一致性、`top_n`
-  设置持久化往返、删除不存在订阅返回 404、同 URL 重复导入幂等合并、`mode=untested`
-  范围测速共 5 组端到端用例。
-
-**验证**：`cargo test -p subhub-core -p subhub-server` **38 测试全过**（core
-32 + server 6，本轮新增 12）；clippy 0 警告；release 构建通过。
-
-## 代码审计记录（Round R，引擎运行时与数据完整性复查）
-
-在 Round Q 全面修复基础上，对前几轮未覆盖的
-`engine.rs`（引擎运行时）与「重复添加幂等合并」做专项复查，并落地一处可测性改进：
-
-- **`engine.rs` 复查（结论：已加固，无需大改）**：逐一核对引擎进程管理——RAII
-  `EngineGuard` 保证子进程与临时目录在所有退出路径（含 `spawn` 之后的早退
-  `?`）均被清理；`EngineDirSeq` 计数器 +
-  pid 保证并发拉起目录互不覆盖；`engine_ready`
-  在引擎进程自行退出时立即返回（不再傻等整段超时）。**引擎配置 YAML 注入已安全**：节点
-  `name` 经 `to_clash_meta` 由 `serde_yaml`
-  序列化（自动引号转义），`proxy-groups` 引用处再叠加 `escape_yaml_scalar`
-  双保险，攻击者控制的节点名无法逃逸标量注入任意配置。
-- **Per-sub 刷新错误上抛（结论：已满足）**：复查确认 `do_refresh_one` 失败时写入
-  `health.last_error` 并由 `refresh_subscription` 持久化，前端 `loadSubs`
-  重渲染经 `.sub-err`
-  红字展示，因此「webui 错误上抛」缺口实际已闭合，无需额外改动。
-- **幂等合并提取为可单测纯函数（R2）**：此前「重复 URL 按 source 就地合并」逻辑只存在于 server 的
-  `add_subscriptions` 闭包内、仅由端到端覆盖。现抽出为
-  `subhub_core::ops::merge_subscriptions_by_source`（单一真相源，被
-  `/api/subscriptions` 使用；`/api/subscriptions/import` 是备份恢复，按 source
-  URL / 备份 `uid` 自己匹配，不走这里），并修复返回 `added`
-  计数在「重复添加（实为 refresh）」时被整份节点数虚高的小瑕疵——现在只统计**真正新建**订阅的节点数。核心新增 4
-  个单测覆盖：新建计数、重复添加不重不漏、拉取失败时保留旧节点、refresh 保留存活节点已测健康。
-
-**验证**：`cargo clippy --release -p subhub-core -p subhub-server`
-0 警告；`cargo test -p subhub-core -p subhub-server` **42 测试全过**（core 36 +
-server 6，本轮新增 4）；release 构建通过；`docs/test_subhub.py` 隔离库端到端
-**ALL CHECKS PASSED**（含同 URL 重复导入幂等合并用例）。
-
-## 代码审计记录（Round S，地区识别增强 + 测速进度流式化）
-
-针对「大量节点被分入 OTHER」「测速无进度提示」「测速点击失败 405」三处问题，实施如下修复：
-
-- **地区识别增强（`core/src/model.rs` 的
-  `region()`）**：重写为 4 级优先级匹配——① 国旗 emoji 直接映射；② 中英文国家/地区全名子串表（扩充到 ~90
-  条，含从真实节点库反查补全的乌克兰、哈萨克、柬埔寨、缅甸、老挝等）；③
-  3 字母机场码表；④ 2 字母国家码 + 安全前缀变体（整词 token 匹配，杜绝
-  `russia`→`us` 误判）。真实节点库（3382 节点）验证：OTHER 从 1122 降到 701。
-- **WebUI 地区列取值顺序（`webui/app.js`）**：改为
-  `outbound_country || region || "OTHER"`，优先展示真实出口地区。
-- **测速改为 SSE 流式（`server/src/lib.rs` + `webui/app.js` + `index.html` +
-  `style.css`）**：`/api/speedtest` 由一次性 JSON 响应改为 `GET` +
-  `text/event-stream` 流式；后端 `tcp_ping_all(..., Some(&cb))`
-  每测完一个节点推送 `progress` 事件（含
-  `done/total/name/available/latency_ms/bandwidth_bps`），结束推 `done`
-  汇总；前端用 `fetch` + `ReadableStream` 消费，实时渲染进度条与「当前节点 /
-  Ping / 带宽」。`server` 侧提取 `run_engine_passes()`，移除一次性
-  `SpeedTestResp` 结构。
-- **修复测速进度「到 x/x 不结束」（`server/src/lib.rs` +
-  `server/src/engine.rs` +
-  `webui/app.js`）**：原进度只统计 TCP 阶段，配置引擎后「HTTP 延迟 +
-  带宽」阶段在后台静默运行、无反馈，进度条满格却迟迟不结束。改为将进度总量贯穿三阶段——无引擎
-  `total = 节点数`，有引擎 `total = 节点数 × 3`（TCP /
-  HTTP 延迟 / 带宽各占一段），引擎两阶段通过新增的 `on_progress`
-  回调（`engine_http_latency` / `engine_bandwidth`）逐节点回报；每个 `progress`
-  事件带 `phase`
-  字段，前端据此标注「测 HTTP 延迟 / 测带宽」且不再把测量中的节点误显为「超时」。进度条现在**真正到 100% 才结束**。
-- **修复测速 405**：路由由 `post(speedtest)` 改为 `get(speedtest)`（前端用
-  `fetch` GET 消费 SSE，原 POST 导致 405 Method Not Allowed）。
-- **`core/src/speedtest.rs`**：`tcp_ping_all` 进度回调签名由泛型 `F` 改为
-  `Option<&(dyn Fn(TestProgress) + Sync)>`，消除编译期模糊（E0283/E0425），闭包标注
-  `subhub_core::speedtest::TestProgress`。
-- **单测**：`core/src/model.rs` 新增 `region_resolves_common_naming_styles` /
-  `region_prefix_variant_safe_from_false_positive`（`ukraine-kyiv`→`UA`、`ruse-node`→`OTHER`）/
-  `region_flag_emoji_maps_to_code` / `region_more_countries_from_real_db`。
-
-**验证**：`cargo clippy --release -p subhub-core -p subhub-server`
-0 警告；`cargo test -p subhub-core --lib`
-全部通过（含本轮新增地区单测）；release 构建通过；WebUI 测速进度条与实时节点信息正常显示，405 不再出现。
+各轮审计的完整问题清单、修复内容与验证记录已归档到
+[`CHANGELOG.md`](CHANGELOG.md)（按版本/阶段）与 `docs/AUDIT-REPORT-<日期>-R*.md`。
+本 README 只描述当前行为，不再保留历史叙事。
 
 ## 复用的第三方引擎（可选）
 
