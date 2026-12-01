@@ -479,12 +479,18 @@ pub struct SubSummary {
 /// 测速 / 解锁 / 出口检测共用 `SpeedTestReq`，其 `timeout_ms` 与
 /// `concurrency` 直接来自查询串。没有上限时，`timeout_ms=u64::MAX`
 /// 可以让 64 个 TCP worker（或引擎进程）几乎永久占用，属于低成本的
-/// 本地/局域网 DoS；并发也无需超过 TCP 层的 64 上限。
+/// 本地/局域网 DoS；并发也无需超过 TCP 层的 64 上限。下限同样重要：
+/// `timeout_ms=0` 会让所有 TCP 连接立即失败并被判成不可用。
 pub(crate) const MAX_SPEEDTEST_TIMEOUT_MS: u64 = 60_000;
+/// 下限不是「随便填 0 就立即超时」：`TcpStream::connect_timeout(_, 0)` 会
+/// 立刻失败，随后 `available=false` 还会累加连续失败计数，配置了自动移除
+/// 时甚至会误删节点。给一个 1s 的保底值，既不让 0 变成破坏性输入，也不
+/// 影响正常调用方的 4s/8s 默认值。
+pub(crate) const MIN_SPEEDTEST_TIMEOUT_MS: u64 = 1_000;
 pub(crate) const MAX_SPEEDTEST_CONCURRENCY: usize = 64;
 
 pub(crate) fn clamp_speedtest_timeout(value: u64) -> u64 {
-    value.min(MAX_SPEEDTEST_TIMEOUT_MS)
+    value.clamp(MIN_SPEEDTEST_TIMEOUT_MS, MAX_SPEEDTEST_TIMEOUT_MS)
 }
 
 pub(crate) fn clamp_speedtest_concurrency(value: usize) -> usize {
@@ -496,10 +502,11 @@ mod tests {
     use super::{clamp_speedtest_concurrency, clamp_speedtest_timeout};
 
     #[test]
-    fn speedtest_inputs_are_capped_not_lowered() {
+    fn speedtest_inputs_are_clamped() {
         assert_eq!(clamp_speedtest_timeout(4_000), 4_000);
         assert_eq!(clamp_speedtest_timeout(u64::MAX), 60_000);
-        assert_eq!(clamp_speedtest_timeout(0), 0, "0 保持原语义，交给下层处理");
+        assert_eq!(clamp_speedtest_timeout(0), 1_000, "0 不得变成立即超时");
+        assert_eq!(clamp_speedtest_timeout(500), 1_000);
         assert_eq!(clamp_speedtest_concurrency(20), 20);
         assert_eq!(clamp_speedtest_concurrency(usize::MAX), 64);
         assert_eq!(clamp_speedtest_concurrency(0), 0, "0 由下层 clamp 到 1");

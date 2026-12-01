@@ -256,7 +256,16 @@ pub(crate) async fn speedtest(
         proxies
     };
 
-    Ok(run_speedtest_sse(state, proxies, timeout_ms, concurrency, speedtest_guard).await)
+    // 全量测速覆盖所有订阅，保持按 fingerprint 全库回写。
+    Ok(run_speedtest_sse(
+        state,
+        proxies,
+        timeout_ms,
+        concurrency,
+        None,
+        speedtest_guard,
+    )
+    .await)
 }
 
 /// Progress units for one SSE run: one per node for TCP, plus one per node for
@@ -308,6 +317,7 @@ pub(crate) async fn run_speedtest_sse(
     proxies: Vec<Proxy>,
     timeout_ms: u64,
     concurrency: usize,
+    scope: Option<std::collections::HashSet<String>>,
     speedtest_guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Sse<impl stream::Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SpeedEvent>();
@@ -439,8 +449,11 @@ pub(crate) async fn run_speedtest_sse(
             &tcp_results,
             &http,
             &bw,
-            crate::PersistMode::Full,
-            has_engine,
+            crate::PersistOptions {
+                mode: crate::PersistMode::Full,
+                engine_configured: has_engine,
+                scope: scope.as_ref(),
+            },
         );
         if let Err(error) = persist_all(&state) {
             eprintln!("[db] 测速结果保存失败，停止发送成功汇总: {error}");
@@ -527,7 +540,18 @@ pub(crate) async fn speedtest_subscription(
     if proxies.is_empty() {
         return Err((StatusCode::NOT_FOUND, "订阅不存在或没有节点".into()));
     }
-    Ok(run_speedtest_sse(state, proxies, timeout_ms, concurrency, speedtest_guard).await)
+    // 单订阅测速只回写这一个订阅；同指纹节点可能同时存在于别的订阅，
+    // 不能因为测了 A 就把 B 的可用状态和连续失败计数一起改掉。
+    let scope = std::collections::HashSet::from([id]);
+    Ok(run_speedtest_sse(
+        state,
+        proxies,
+        timeout_ms,
+        concurrency,
+        Some(scope),
+        speedtest_guard,
+    )
+    .await)
 }
 
 /// Validate an upstream pull-proxy by fetching a probe URL through it. Used by

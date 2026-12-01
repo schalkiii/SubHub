@@ -349,6 +349,7 @@ async fn run_and_persist_speedtest_locked(
     proxies: &[Proxy],
     timeout_ms: u64,
     concurrency: usize,
+    scope: Option<&std::collections::HashSet<String>>,
 ) -> usize {
     let engine_bin = engine_bin_of(state);
     let engine_configured = engine_bin.is_some();
@@ -360,8 +361,11 @@ async fn run_and_persist_speedtest_locked(
         &tcp,
         &http,
         &bandwidth,
-        PersistMode::Full,
-        engine_configured,
+        PersistOptions {
+            mode: PersistMode::Full,
+            engine_configured,
+            scope,
+        },
     )
 }
 
@@ -369,6 +373,15 @@ async fn run_and_persist_speedtest_locked(
 enum PersistMode {
     Full,
     TcpOnly,
+}
+
+/// 测速回写选项。把 `mode` / `engine_configured` / `scope` 收成一个结构，
+/// 避免回写函数参数过多，也防止调用方把 scope 与 mode 传错位置。
+#[derive(Clone, Copy)]
+struct PersistOptions<'a> {
+    mode: PersistMode,
+    engine_configured: bool,
+    scope: Option<&'a std::collections::HashSet<String>>,
 }
 
 /// 按 fingerprint 回写测速结果并更新 `last_tested_at`，供测试与默认完整测速使用。
@@ -391,8 +404,11 @@ fn persist_results(
         tcp,
         http,
         bw,
-        PersistMode::Full,
-        engine_configured,
+        PersistOptions {
+            mode: PersistMode::Full,
+            engine_configured,
+            scope: None,
+        },
     )
 }
 
@@ -407,9 +423,13 @@ fn persist_results_with_mode(
 
     bw: &[Option<Option<f64>>],
 
-    mode: PersistMode,
-    engine_configured: bool,
+    options: PersistOptions<'_>,
 ) -> usize {
+    let PersistOptions {
+        mode,
+        engine_configured,
+        scope,
+    } = options;
     let now = now_ms();
 
     let fp_to_idx: std::collections::HashMap<String, usize> = proxies
@@ -497,6 +517,13 @@ fn persist_results_with_mode(
     let mut guard = state.store.lock_ok();
 
     for sub in guard.iter_mut() {
+        // 只写回本轮真正测过的订阅。单订阅测速 / 定时健康检查只拿一份子集
+        // 快照，若仍按 fingerprint 全库匹配，会把同指纹节点在未选中的订阅
+        // （包括用户已停用的订阅）里一并改写，甚至触发 remove_after_fails
+        // 误删。`None` 表示全库测速，保持原有全局回写语义。
+        if scope.is_some_and(|ids| !ids.contains(&sub.id)) {
+            continue;
+        }
         for p in sub.proxies.iter_mut() {
             if let Some((lat, tcp_avail, h, dl, measured, ran_engine, tcp_ms)) =
                 by_fp.get(&p.fingerprint())
@@ -678,6 +705,7 @@ async fn run_health_check_core(
     proxies: Arc<Vec<Proxy>>,
     timeout_ms: u64,
     concurrency: usize,
+    scope: &std::collections::HashSet<String>,
 ) -> usize {
     if proxies.is_empty() {
         return 0;
@@ -701,8 +729,11 @@ async fn run_health_check_core(
         &tcp_results,
         &none_u64,
         &none_f64,
-        PersistMode::TcpOnly,
-        engine_configured,
+        PersistOptions {
+            mode: PersistMode::TcpOnly,
+            engine_configured,
+            scope: Some(scope),
+        },
     )
 }
 
@@ -1482,14 +1513,19 @@ pub async fn run_server() -> bool {
                 // 已停用的订阅不参与定时重测：`health.enabled` 是用户意图
                 // （备份恢复里也会带回该状态），继续探测等于在测用户关掉的东西，
                 // 还会把结果写回并影响连续失败计数。
-                let all: Arc<Vec<Proxy>> = {
+                let (all, enabled_ids): (Arc<Vec<Proxy>>, std::collections::HashSet<String>) = {
                     let g = st.store.lock_ok();
-                    Arc::new(
-                        g.iter()
-                            .filter(|s| s.health.enabled)
-                            .flat_map(|s| s.proxies.iter().cloned())
-                            .collect(),
-                    )
+                    let ids = g
+                        .iter()
+                        .filter(|s| s.health.enabled)
+                        .map(|s| s.id.clone())
+                        .collect();
+                    let proxies = g
+                        .iter()
+                        .filter(|s| s.health.enabled)
+                        .flat_map(|s| s.proxies.iter().cloned())
+                        .collect();
+                    (Arc::new(proxies), ids)
                 };
                 if all.is_empty() {
                     continue;
@@ -1498,7 +1534,8 @@ pub async fn run_server() -> bool {
                 // nodes exist, so we never open thousands of sockets simultaneously.
                 let concurrency = 20usize;
                 let timeout_ms = 4000u64;
-                run_health_check_core(&st, Arc::clone(&all), timeout_ms, concurrency).await;
+                run_health_check_core(&st, Arc::clone(&all), timeout_ms, concurrency, &enabled_ids)
+                    .await;
                 persist_background(&st);
                 // 定时清理「连续 N 天无可用节点」的订阅（阈值 > 0 时生效）。
                 if let Err(error) = prune_dead_subscriptions(&st, now_ms()) {

@@ -241,7 +241,9 @@ pub(crate) async fn add_subscriptions(
     // Auto health + speedtest on first add. TCP latency always runs; HTTP
     // latency (and any enabled engine probe) uses the engine if set.
     if !fresh_nodes.is_empty() {
-        run_and_persist_speedtest_locked(&state, &fresh_nodes, 4000, 30).await;
+        // 批量添加可能同时刷新多条订阅，fresh_nodes 跨订阅；保持全库按
+        // fingerprint 回写，避免同节点在另一条订阅里保留过期结论。
+        run_and_persist_speedtest_locked(&state, &fresh_nodes, 4000, 30, None).await;
     }
 
     persist_or_500(&state)?;
@@ -298,6 +300,7 @@ pub(crate) async fn import_raw(
     sub.health.last_updated_at = Some(now);
 
     let new_proxies = sub.proxies.clone();
+    let new_sub_id = sub.id.clone();
 
     let (total, added) = {
         let mut guard = state.store.lock_ok();
@@ -314,7 +317,9 @@ pub(crate) async fn import_raw(
     // auto speedtest for the freshly pasted nodes (TCP always; engine if set)
 
     if !new_proxies.is_empty() {
-        run_and_persist_speedtest_locked(&state, &new_proxies, 4000, 30).await;
+        // 本次只新增了一条本地订阅，结果只回写它，别碰其他订阅里的同指纹节点。
+        let scope = std::collections::HashSet::from([new_sub_id]);
+        run_and_persist_speedtest_locked(&state, &new_proxies, 4000, 30, Some(&scope)).await;
     }
 
     persist_or_500(&state)?;
@@ -637,6 +642,23 @@ pub(crate) async fn delete_subscription(
     )
 }
 
+/// Validate a user-supplied subscription name. Control characters are rejected
+/// because they are invisible in the list yet survive into backups / exports and
+/// can corrupt log lines; whitespace-only names are rejected as empty.
+fn validate_sub_name(raw: &str) -> Result<&str, &'static str> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("empty_name");
+    }
+    if name.chars().any(char::is_control) {
+        return Err("invalid_name");
+    }
+    if name.len() > 256 {
+        return Err("name_too_long");
+    }
+    Ok(name)
+}
+
 /// Rename a single subscription. Accepts a non-empty `name`; blanks are
 /// rejected so a subscription never ends up with an empty display name.
 /// Returns 404 when the id matches nothing.
@@ -645,23 +667,15 @@ pub(crate) async fn rename_subscription(
     Path(id): Path<String>,
     Json(req): Json<RenameSubReq>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let name = req.name.trim();
-
-    if name.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "status": "empty_name" })),
-        );
-    }
-
-    // 限制长度，避免异常超长 / 仅由控制字符构成的非空名写入（虽仅作展示，
-    // 但仍防止存储与导出时被滥用）。与 set_settings 的字段上限保持一致量级。
-    if name.len() > 256 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "status": "name_too_long" })),
-        );
-    }
+    let name = match validate_sub_name(&req.name) {
+        Ok(name) => name,
+        Err(status) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "status": status })),
+            );
+        }
+    };
 
     let mut found = false;
     {
@@ -836,7 +850,10 @@ pub(crate) async fn do_refresh_one(state: &AppState, id: &str) -> Option<serde_j
     // on every refresh — BestSub incremental-update behaviour).
 
     if source_type == "remote" && !new_nodes.is_empty() {
-        run_and_persist_speedtest_locked(state, &new_nodes, 4000, 30).await;
+        // 只刷新了这一条订阅，测速结果也只回写它；同指纹节点可能同时存在
+        // 于其他订阅，不能顺带改掉它们的可用状态 / 连续失败计数。
+        let scope = std::collections::HashSet::from([id.to_string()]);
+        run_and_persist_speedtest_locked(state, &new_nodes, 4000, 30, Some(&scope)).await;
     }
 
     Some(result)
@@ -861,6 +878,23 @@ pub(crate) async fn refresh_subscription(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_name_rejects_blank_control_and_overlong() {
+        assert_eq!(
+            super::validate_sub_name("  我的机场  ").unwrap(),
+            "我的机场"
+        );
+        assert_eq!(super::validate_sub_name("   ").unwrap_err(), "empty_name");
+        assert_eq!(
+            super::validate_sub_name("bad\u{0007}name").unwrap_err(),
+            "invalid_name"
+        );
+        assert_eq!(
+            super::validate_sub_name(&"a".repeat(257)).unwrap_err(),
+            "name_too_long"
+        );
+    }
 
     #[test]
     fn backup_outbound_country_is_normalized_or_cleared() {

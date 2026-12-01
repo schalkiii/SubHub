@@ -349,7 +349,7 @@ async fn speedtest_runs_are_serialized() {
     let first = super::speedtest_lock().clone().lock_owned().await;
     let second = tokio::spawn(async move {
         let _guard = super::speedtest_lock().clone().lock_owned().await;
-        super::run_and_persist_speedtest_locked(&state, &[], 1000, 1).await
+        super::run_and_persist_speedtest_locked(&state, &[], 1000, 1, None).await
     });
     assert!(!second.is_finished(), "second run must wait for the first");
     drop(first);
@@ -495,8 +495,11 @@ fn engine_setting_snapshot_controls_full_result() {
         std::slice::from_ref(&tcp),
         &[Some(None)],
         &[None],
-        super::PersistMode::Full,
-        true,
+        super::PersistOptions {
+            mode: super::PersistMode::Full,
+            engine_configured: true,
+            scope: None,
+        },
     );
     assert_eq!(state.store.lock_ok()[0].proxies[0].available, Some(false));
 }
@@ -533,8 +536,11 @@ fn tcp_only_health_check_preserves_engine_verdict() {
         std::slice::from_ref(&tcp_ok),
         &[None],
         &[None],
-        super::PersistMode::TcpOnly,
-        true,
+        super::PersistOptions {
+            mode: super::PersistMode::TcpOnly,
+            engine_configured: true,
+            scope: None,
+        },
     );
     {
         let guard = state.store.lock_ok();
@@ -553,8 +559,11 @@ fn tcp_only_health_check_preserves_engine_verdict() {
         &[tcp_ok],
         &[None],
         &[None],
-        super::PersistMode::TcpOnly,
-        true,
+        super::PersistOptions {
+            mode: super::PersistMode::TcpOnly,
+            engine_configured: true,
+            scope: None,
+        },
     );
     assert_eq!(state.store.lock_ok()[0].proxies[0].available, Some(true));
 
@@ -574,13 +583,70 @@ fn tcp_only_health_check_preserves_engine_verdict() {
         &[tcp_fail],
         &[None],
         &[None],
-        super::PersistMode::TcpOnly,
-        true,
+        super::PersistOptions {
+            mode: super::PersistMode::TcpOnly,
+            engine_configured: true,
+            scope: None,
+        },
     );
     let guard = state.store.lock_ok();
     let after = &guard[0].proxies[0];
     assert_eq!(after.available, Some(false));
     assert_eq!(after.consecutive_failures, 1);
+}
+
+#[test]
+fn scoped_persist_only_touches_named_subscription() {
+    // 单订阅测速 / 定时健康检查只拿到一部分节点快照；同指纹节点若同时
+    // 存在于另一条订阅，按全库 fingerprint 回写会污染那条订阅。scope
+    // 必须把写入限制在本轮实际测过的订阅上。
+    use subhub_core::speedtest::SpeedTestResult;
+
+    let state = test_state();
+    let mut p = Proxy::new("n".to_string(), ProxyType::Ss, "1.2.3.4".to_string(), 8388);
+    p.password = Some("pw".to_string());
+    p.method = Some("aes-256-gcm".to_string());
+
+    let first_id = {
+        let mut guard = state.store.lock_ok();
+        guard[0].proxies.push(p.clone());
+        guard[0].id.clone()
+    };
+    let mut other =
+        subhub_core::Subscription::new("other".to_string(), "pasted".to_string(), vec![p.clone()]);
+    other.id = "sub_other".to_string();
+    state.store.lock_ok().push(other);
+
+    let tcp = SpeedTestResult {
+        fingerprint: p.fingerprint(),
+        name: p.name.clone(),
+        tcp_latency_ms: None,
+        http_latency_ms: None,
+        available: false,
+        download_speed_bps: None,
+        error: Some("down".to_string()),
+    };
+    let scope = std::collections::HashSet::from([first_id]);
+    super::persist_results_with_mode(
+        &state,
+        std::slice::from_ref(&p),
+        std::slice::from_ref(&tcp),
+        &[None],
+        &[None],
+        super::PersistOptions {
+            mode: super::PersistMode::Full,
+            engine_configured: false,
+            scope: Some(&scope),
+        },
+    );
+
+    let guard = state.store.lock_ok();
+    assert_eq!(guard[0].proxies[0].available, Some(false));
+    assert_eq!(
+        guard[1].proxies[0].available, None,
+        "未选中的订阅不得被改写"
+    );
+    assert_eq!(guard[1].proxies[0].last_tested_at, None);
 }
 
 #[test]
