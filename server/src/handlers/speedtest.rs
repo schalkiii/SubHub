@@ -223,9 +223,9 @@ pub(crate) async fn speedtest(
 
     Query(req): Query<SpeedTestReq>,
 ) -> Result<Sse<impl stream::Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
-    let timeout_ms = req.timeout_ms.unwrap_or(4000);
+    let timeout_ms = clamp_speedtest_timeout(req.timeout_ms.unwrap_or(4000));
 
-    let concurrency = req.concurrency.unwrap_or(20);
+    let concurrency = clamp_speedtest_concurrency(req.concurrency.unwrap_or(20));
     let speedtest_guard = speedtest_lock().clone().lock_owned().await;
 
     // snapshot proxies (release lock before the (blocking) test)
@@ -513,8 +513,8 @@ pub(crate) async fn speedtest_subscription(
     Path(id): Path<String>,
     Query(req): Query<SpeedTestReq>,
 ) -> Result<Sse<impl stream::Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
-    let timeout_ms = req.timeout_ms.unwrap_or(4000);
-    let concurrency = req.concurrency.unwrap_or(20);
+    let timeout_ms = clamp_speedtest_timeout(req.timeout_ms.unwrap_or(4000));
+    let concurrency = clamp_speedtest_concurrency(req.concurrency.unwrap_or(20));
     let speedtest_guard = speedtest_lock().clone().lock_owned().await;
     let proxies: Vec<Proxy> = {
         let guard = state.store.lock_ok();

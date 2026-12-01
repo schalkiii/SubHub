@@ -84,6 +84,12 @@
 - 第四轮健壮性：节点分页对超大 `page` 使用饱和运算（debug 不再 panic）；订阅
   默认名改用 URL 解析，userinfo / IPv6 不再派生出 `user` / `[`；`status()` 去掉
   冗余判断；添加订阅只展开一次 base64 输入。
+- 第五轮入口防护：全局 / 单订阅测速、解锁检测、出口地区检测统一限制
+  `timeout_ms <= 60s`、`concurrency <= 64`，避免单个请求长期占用 64 个
+  TCP worker 或引擎进程配额。
+- 第五轮解锁检测：引擎整体失败（`services` 为空）时不再覆盖旧解锁矩阵，
+  响应也回显旧值；解锁 / 出口检测与测速共用 `speedtest_lock`，避免并发
+  争抢引擎进程和覆盖 `last_tested_at`。
 
 ### Refactor
 
@@ -107,6 +113,8 @@
 - 第四轮新增监听地址校验 / IPv6 解析、外部地址格式、订阅名 URL 派生、分页
   溢出、排序缺失值双方向、仪表盘死节点过滤、清理跳过停用订阅回归；E2E 增加
   `remove_sub_after_days` 清理断言；core/server 测试增至 223 个。
+- 第五轮新增测速参数上限、解锁空结果保留旧矩阵、无旧值时返回空默认的单元
+  测试；core/server 测试增至 226 个。
 
 ### Docs
 
@@ -119,6 +127,8 @@
 - 第四轮 README 去掉四段历史审计叙事（归档到 CHANGELOG / AUDIT 报告），补齐
   `bind_addr`、`external_host`、停用订阅清理语义；新增
   `docs/AUDIT-REPORT-2026-12-01-R4.md`。
+- 新增 `docs/AUDIT-REPORT-2026-12-01-R5.md`，记录测速入口上限、解锁回退与
+  检测互斥三项修复及验证。
 
 ### Verification
 

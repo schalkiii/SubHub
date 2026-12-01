@@ -19,7 +19,10 @@ pub(crate) async fn geo_detect(
 
     Json(req): Json<SpeedTestReq>,
 ) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, String)> {
-    let timeout_ms = req.timeout_ms.unwrap_or(8000);
+    // 与测速 / 解锁共用同一把锁：出口检测也会拉起引擎并写回节点，不能和
+    // 全量测速同时跑，否则引擎进程配额被两边争抢、`last_tested_at` 也会乱。
+    let _speedtest_guard = speedtest_lock().clone().lock_owned().await;
+    let timeout_ms = clamp_speedtest_timeout(req.timeout_ms.unwrap_or(8000));
 
     let mut proxies: Vec<Proxy> = {
         let guard = state.store.lock_ok();

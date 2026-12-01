@@ -50,6 +50,11 @@ Tauri v2 桌面壳。
   必须注册在全部路由之后，并由 `into_make_service_with_connect_info` 提供来源 IP。
 - **写库失败不能报成功**：用户写接口传播 500，SSE 不发 `Done`，后台只记录错误；
   多字段设置先在 SQLite 事务中全部提交，再更新内存。
+- **测速 / 检测入口参数必须钳制**：所有入口的 `timeout_ms` 走
+  `api::clamp_speedtest_timeout`（≤60s）、`concurrency` 走
+  `api::clamp_speedtest_concurrency`（≤64），不要直接信任查询串。解锁 /
+  出口检测必须和测速共用 `speedtest_lock`；解锁结果 `services` 为空表示
+  本轮没跑成，不得覆盖旧矩阵与 `last_tested_at`。
 - **排序缺失值恒沉底**：列表与导出的延迟 / 带宽排序，未测值（`None` 或 NaN/Inf）
   在升序和降序都必须排在最后；统一用 `core::ops::cmp_opt_u64_missing_last` /
   `cmp_opt_f64_missing_last`，禁止对整体排序结果 `reverse()`。
