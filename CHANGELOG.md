@@ -85,6 +85,12 @@
   默认名改用 URL 解析，userinfo / IPv6 不再派生出 `user` / `[`；`status()` 去掉
   冗余判断；添加订阅只展开一次 base64 输入。
 
+### Refactor
+
+- 第四轮结构调整：`server/src/lib.rs` 从 3103 行降到约 1.6k 行，请求 / 响应
+  DTO 移到 `api.rs`，订阅抓取与用量解析移到 `fetch.rs`，测速核心移到
+  `speedtest_core.rs`，单测移到 `tests.rs`；根模块统一重导出，调用方与行为不变。
+
 ### Tests
 
 - 新增 AnyTLS YAML、VLESS 缺省安全层、Trojan gRPC、sing-box HTTP 往返、

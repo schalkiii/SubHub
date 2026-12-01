@@ -24,9 +24,10 @@
    两种说法（R4-08）；4 处代码注释描述的 UI/HTTP 方法与现状不符（R4-09）。
 2. **文档缺漏**：发现 1 处。`bind_addr` / `external_host` 的合法格式、生效
    时机、桌面端限制均无文档（R4-05、R4-08）。
-3. **架构优化点**：发现 1 处。`server/src/lib.rs` 约 2600 行，混合 DTO、
+3. **架构优化点**：发现 1 处。`server/src/lib.rs` 曾约 2600 行，混合 DTO、
    抓取、测速核心、持久化、路由与测试，是 server 的主要维护瓶颈（R4-14）。
-   WebUI 单文件 4.3k 行属可接受的技术选择，本轮不做拆分。
+   本轮已按纯搬迁拆出四个模块，`lib.rs` 降到约 1.6k 行；WebUI 单文件 4.3k
+   行属可接受的技术选择，暂不拆分。
 4. **代码写法**：发现 7 处。死节点污染仪表盘统计（R4-02）、排序缺失值方向
    错误（R4-03）、订阅名解析错误（R4-06）、分页溢出（R4-07）、冗余判断
    （R4-11）、重复展开（R4-12）、前端未夹取宽度（R4-13）。
@@ -167,6 +168,8 @@
   但服务端最核心的状态机仍集中在一个文件。
 - 影响：任何改动都需要在 2600 行里定位；合并冲突面大；新 Agent 上手成本高。
   属结构性债，不建议与功能修复同批动。
+- 处理：2026-12-01 已按纯搬迁拆分，`lib.rs` 降到约 1.6k 行；DTO、抓取、测速核心、
+  单测分别移到 `api.rs` / `fetch.rs` / `speedtest_core.rs` / `tests.rs`，行为不变。
 
 ### R4-15（中）handler 纯逻辑与清理路径缺单元测试
 
@@ -299,15 +302,17 @@
 - 验证：`node --check`；页面健康条宽度不变。
 - affected_files：`webui/app.js`
 
-### S4-14（对应 R4-14，P2，本轮不执行）
+### S4-14（对应 R4-14，P2，已执行）
 
-- 做法：分三步纯搬迁、不改逻辑：① 抓取与 usage 解析 → `server/src/fetch.rs`；
-  ② 测速核心 + 回写 → `server/src/speedtest_core.rs`；③ DTO 与路由装配 → 保留在
-  `lib.rs`。每步单独提交、全量测试通过再下一步。
-- 文件：`server/src/lib.rs`（拆分新增文件）。
-- 验证：每步 `cargo test --workspace` 全绿、Clippy 零警告；外部行为无变化。
-- affected_files：`server/src/lib.rs`、`server/src/fetch.rs`、`server/src/speedtest_core.rs`
-- 说明：改动面大、纯结构调整，建议单独排期，不与本轮修复混做。
+- 做法：分步纯搬迁、不改逻辑：① 抓取与 usage 解析 → `server/src/fetch.rs`；
+  ② 测速核心 → `server/src/speedtest_core.rs`；③ 请求 / 响应 DTO →
+  `server/src/api.rs`；单测 → `server/src/tests.rs`。根模块用 `pub(crate) use`
+  重导出，原路径调用方无需改动。
+- 文件：`server/src/lib.rs`（拆分新增上述文件）；`lib.rs` 从 3103 行降到约 1.6k。
+- 验证：每步 `cargo check`；最终 `cargo test --workspace` 223 通过、
+  Clippy 零警告、fmt 干净；外部行为无变化。
+- affected_files：`server/src/lib.rs`、`server/src/api.rs`、`server/src/fetch.rs`、
+  `server/src/speedtest_core.rs`、`server/src/tests.rs`
 
 ### S4-15（对应 R4-15，P1）
 
@@ -337,8 +342,7 @@
 - **P1**：S4-15 补单测与 E2E。可并行；文件见条目。
 - **P2**：S4-06 / S4-07 / S4-09 / S4-10 / S4-11 / S4-12 / S4-13。
   各自独立；S4-09/10 与 S4-01/06 共享 `lib.rs`，需串行。
-- **P2（延后）**：S4-14 `lib.rs` 拆分。需单独排期；改
-  `server/src/lib.rs` 等。
+- **P2（已完成）**：S4-14 `lib.rs` 拆分。DTO / 抓取 / 测速核心 / 单测已分模块。
 
 注：S4-02 与 S4-03 都改 `nodes.rs`，同一执行者按顺序做；S4-01、S4-06、S4-09、S4-10
 都改 `server/src/lib.rs`，同一执行者按顺序做。其余条目可独立执行。
@@ -346,8 +350,7 @@
 ## 六、执行记录
 
 - 2026-12-01：完成第四轮七维度审计，基线 211 个测试、Clippy、fmt 全部通过。
-- 2026-12-01：R4-01～R4-13、R4-15 已修复并补测试（R4-14 巨型模块拆分经评估延后，
-  不阻塞发布）：
+- 2026-12-01：R4-01～R4-15 已全部处理（R4-14 在修复完成后按纯搬迁拆分）：
   - `bind_addr` 只接受 IP 字面量，启动解析失败 fail-closed 回退 `127.0.0.1`；
     `external_host` 拒绝 scheme / 路径 / userinfo，分享网址不再重复端口或协议。
   - 仪表盘延迟 / 带宽只统计未判死节点；列表与导出排序的缺失值在升序、降序下都沉底。
@@ -355,10 +358,12 @@
   - WebUI 健康条宽度夹取、监听地址提示读取真实配置；补齐 prune 端到端用例。
   - 合并 `/api/proxies` 与 `/api/nodes/top` 重复的节点 JSON 组装逻辑。
   - 清理 4 处陈旧注释、`status()` 冗余判断、添加订阅重复展开。
+  - R4-14：`lib.rs` 拆出 `api.rs` / `fetch.rs` / `speedtest_core.rs` / `tests.rs`，
+    根模块 `pub(crate) use` 重导出，调用方与行为不变。
 - 验证：`cargo test --workspace --locked` 223 通过（core 164 + server 59，
   1 ignored）；`cargo clippy --workspace --all-targets -- -D warnings` 零警告；
   `cargo fmt --all -- --check` 通过；`node --check webui/app.js` 通过；
   隔离空库 E2E（3006 端口）`docs/test_subhub.py` **ALL CHECKS PASSED**
-  （含 prune 跳过停用订阅）。
+  （含 prune 跳过停用订阅；模块拆分后复跑仍全过）。
   Playwright WebUI smoke 本地未安装 `playwright`，由 CI 门禁覆盖。
 - 发行版：`cargo build --release -p subhub-app` 后从 `target\release` 重启桌面端。

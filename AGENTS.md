@@ -62,7 +62,9 @@ Tauri v2 桌面壳。
 ## 技术栈与目录
 
 - `core/`：纯库（model/parse/ops/export/speedtest），无 IO。
-- `server/`：axum HTTP + WebUI 托管 + 路由（`lib.rs`）+ `handlers/*`。
+- `server/`：axum HTTP + WebUI 托管；`lib.rs` 只留状态 / 路由 / 持久化，
+  `api.rs`（DTO）、`fetch.rs`（抓取与用量）、`speedtest_core.rs`（测速核心）、
+  `handlers/*`、`tests.rs`。
 - `app/`：Tauri v2 原生窗口壳。
 - `webui/`：原生 JS（`app.js` + `index.html` + `style.css`）。
 - 数据一致性：任何写操作后 `persist_all()`；`Db` 只持文件路径不持
