@@ -411,11 +411,55 @@ fn u32_from_json(v: Option<&serde_json::Value>) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
+/// 0 与 >65535 都不是有效字节数；`max-udp-relay-packet-size` 用它。
+fn u16_from_yaml(v: Option<&serde_yaml::Value>) -> Option<u16> {
+    let x = v?;
+    let n = x
+        .as_u64()
+        .or_else(|| x.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+    (1..=65535).contains(&n).then_some(n as u16)
+}
+
+/// TUIC 心跳的 YAML 写法：mihomo 用毫秒整数，也可能有人写成 `"10s"`。
+fn yaml_heartbeat_ms(v: Option<&serde_yaml::Value>) -> Option<u64> {
+    match v? {
+        serde_yaml::Value::Number(n) => n.as_u64().filter(|ms| *ms > 0),
+        serde_yaml::Value::String(s) => parse_duration_ms(s, true),
+        _ => None,
+    }
+}
+
+/// sing-box 的 `heartbeat` 是带单位时长（`"10s"`）；数字按毫秒兜底。
+fn json_heartbeat_ms(v: Option<&serde_json::Value>) -> Option<u64> {
+    match v? {
+        serde_json::Value::Number(n) => n.as_u64().filter(|ms| *ms > 0),
+        serde_json::Value::String(s) => parse_duration_ms(s, true),
+        _ => None,
+    }
+}
+
+fn bool_from_yaml(v: Option<&serde_yaml::Value>) -> Option<bool> {
+    match v? {
+        serde_yaml::Value::Bool(b) => Some(*b),
+        serde_yaml::Value::String(s) => parse_bool_opt(s),
+        _ => None,
+    }
+}
+
 fn parse_bool(v: &str) -> bool {
     matches!(
         v.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+/// 严格布尔：只认常见 true/false 写法，拼错的字符串不能静默变成 `false`。
+fn parse_bool_opt(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 /// ALPN in URIs is a comma-separated list (`h2,http/1.1`).
@@ -507,6 +551,39 @@ fn parse_hop_interval_secs(raw: &str) -> Option<u64> {
     };
     let secs = (value * factor).round() as u64;
     (secs > 0).then(|| secs.max(5))
+}
+
+/// Go 风格时长转毫秒，用于 TUIC 心跳。`bare_is_ms` 决定没有单位时按毫秒
+/// （mihomo 的 `heartbeat-interval`）还是按秒解释。
+fn parse_duration_ms(raw: &str, bare_is_ms: bool) -> Option<u64> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let split = lower
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(lower.len());
+    let value: f64 = lower[..split].parse().ok()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    let unit = lower[split..].trim();
+    let factor = match unit {
+        "" => {
+            if bare_is_ms {
+                1.0
+            } else {
+                1000.0
+            }
+        }
+        "ms" => 1.0,
+        "s" | "sec" | "secs" => 1000.0,
+        "m" | "min" | "mins" => 60_000.0,
+        "h" | "hr" | "hrs" => 3_600_000.0,
+        _ => return None,
+    };
+    let ms = (value * factor).round() as u64;
+    (ms > 0).then_some(ms)
 }
 
 fn yaml_hop_interval(v: &serde_yaml::Value) -> Option<u64> {
@@ -617,6 +694,24 @@ fn from_clash_value(v: &serde_yaml::Value) -> Option<Proxy> {
         .get("reduce-rtt")
         .or_else(|| v.get("zero_rtt_handshake"))
         .and_then(|x| x.as_bool());
+    if type_ == ProxyType::Tuic {
+        p.heartbeat_interval_ms = yaml_heartbeat_ms(
+            v.get("heartbeat-interval")
+                .or_else(|| v.get("heartbeat_interval"))
+                .or_else(|| v.get("heartbeat")),
+        );
+        p.max_udp_relay_packet_size = u16_from_yaml(
+            v.get("max-udp-relay-packet-size")
+                .or_else(|| v.get("max_udp_relay_packet_size")),
+        );
+        p.max_open_streams = u32_from_yaml(
+            v.get("max-open-streams")
+                .or_else(|| v.get("max_open_streams")),
+        )
+        .filter(|n| *n > 0);
+        p.disable_sni = bool_from_yaml(v.get("disable-sni").or_else(|| v.get("disable_sni")));
+        p.fast_open = bool_from_yaml(v.get("fast-open").or_else(|| v.get("fast_open")));
+    }
     let mbps = |key: &str| {
         v.get(key)
             .and_then(|x| x.as_str().and_then(parse_mbps).or_else(|| x.as_u64()))
@@ -792,6 +887,11 @@ fn parse_singbox_json(s: &str) -> Result<Vec<Proxy>, serde_json::Error> {
                     .map(str::to_string);
                 p.udp_over_stream = ob.get("udp_over_stream").and_then(|x| x.as_bool());
                 p.zero_rtt_handshake = ob.get("zero_rtt_handshake").and_then(|x| x.as_bool());
+                p.heartbeat_interval_ms = json_heartbeat_ms(ob.get("heartbeat"));
+                // mihomo 的 max-open-streams 在 sing-box 里是 QUIC 共享字段
+                // max_concurrent_streams，不是 TUIC 独有键。
+                p.max_open_streams =
+                    u32_from_json(ob.get("max_concurrent_streams")).filter(|n| *n > 0);
             }
             // sing-box uses `tls: {}` to enable and `tls: false` to disable; a
             // bare `tls: true`/object means enabled. Don't treat a present key
@@ -1560,6 +1660,10 @@ fn parse_tuic(body: &str, name: Option<String>) -> Option<Proxy> {
         keys.iter()
             .find_map(|k| a.query.get(*k).map(|v| parse_bool(v)))
     };
+    let strict_bool_query = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| a.query.get(*k).and_then(|v| parse_bool_opt(v)))
+    };
     p.udp_over_stream = bool_query(&["udp_over_stream", "udp-over-stream"]);
     p.zero_rtt_handshake = bool_query(&[
         "zero_rtt_handshake",
@@ -1567,6 +1671,22 @@ fn parse_tuic(body: &str, name: Option<String>) -> Option<Proxy> {
         "reduce_rtt",
         "reduce-rtt",
     ]);
+    p.heartbeat_interval_ms = ["heartbeat", "heartbeat_interval", "heartbeat-interval"]
+        .iter()
+        .find_map(|k| a.query.get(*k).and_then(|v| parse_duration_ms(v, true)));
+    let num_query = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|k| a.query.get(*k).and_then(|v| v.trim().parse::<u64>().ok()))
+    };
+    p.max_udp_relay_packet_size =
+        num_query(&["max_udp_relay_packet_size", "max-udp-relay-packet-size"])
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| *n > 0);
+    p.max_open_streams = num_query(&["max_open_streams", "max-open-streams"])
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0);
+    p.disable_sni = strict_bool_query(&["disable_sni", "disable-sni"]);
+    p.fast_open = strict_bool_query(&["fast_open", "fast-open"]);
     p.skip_cert_verify = a
         .query
         .get("insecure")
@@ -2042,7 +2162,7 @@ mod tests {
 
     #[test]
     fn tuic_advanced_fields_parsed_from_uri_clash_and_singbox() {
-        let uri = "tuic://11111111-2222-3333-4444-555555555555:pw@tu.example.com:443?alpn=h3,spdy%2F3.1&congestion_control=bbr&udp_relay_mode=quic&udp_over_stream=1&zero_rtt_handshake=1&sni=tu.example.com#TU";
+        let uri = "tuic://11111111-2222-3333-4444-555555555555:pw@tu.example.com:443?alpn=h3,spdy%2F3.1&congestion_control=bbr&udp_relay_mode=quic&udp_over_stream=1&zero_rtt_handshake=1&heartbeat=15s&max_udp_relay_packet_size=1400&max_open_streams=64&disable_sni=1&fast_open=1&sni=tu.example.com#TU";
         let out = parse_subscription(uri);
         assert_eq!(out.len(), 1);
         let p = &out[0];
@@ -2054,13 +2174,23 @@ mod tests {
         assert_eq!(p.udp_relay_mode.as_deref(), Some("quic"));
         assert_eq!(p.udp_over_stream, Some(true));
         assert_eq!(p.zero_rtt_handshake, Some(true));
+        assert_eq!(p.heartbeat_interval_ms, Some(15_000));
+        assert_eq!(p.max_udp_relay_packet_size, Some(1400));
+        assert_eq!(p.max_open_streams, Some(64));
+        assert_eq!(p.disable_sni, Some(true));
+        assert_eq!(p.fast_open, Some(true));
 
-        let yaml = "proxies:\n  - name: T\n    type: tuic\n    server: tu.example.com\n    port: 443\n    uuid: u\n    password: pw\n    alpn:\n      - h3\n    congestion-controller: bbr\n    udp-relay-mode: native\n    udp-over-stream: true\n    reduce-rtt: true\n";
+        let yaml = "proxies:\n  - name: T\n    type: tuic\n    server: tu.example.com\n    port: 443\n    uuid: u\n    password: pw\n    alpn:\n      - h3\n    congestion-controller: bbr\n    udp-relay-mode: native\n    udp-over-stream: true\n    reduce-rtt: true\n    heartbeat-interval: \"12s\"\n    max-udp-relay-packet-size: 1300\n    max-open-streams: 80\n    disable-sni: true\n    fast-open: false\n";
         let out = parse_subscription(yaml);
         assert_eq!(out[0].congestion_control.as_deref(), Some("bbr"));
         assert_eq!(out[0].udp_relay_mode.as_deref(), Some("native"));
         assert_eq!(out[0].udp_over_stream, Some(true));
         assert_eq!(out[0].zero_rtt_handshake, Some(true));
+        assert_eq!(out[0].heartbeat_interval_ms, Some(12_000));
+        assert_eq!(out[0].max_udp_relay_packet_size, Some(1300));
+        assert_eq!(out[0].max_open_streams, Some(80));
+        assert_eq!(out[0].disable_sni, Some(true));
+        assert_eq!(out[0].fast_open, Some(false));
         assert_eq!(out[0].alpn.as_deref(), Some(&["h3".to_string()][..]));
 
         let json = r#"{
@@ -2068,7 +2198,9 @@ mod tests {
                 { "type": "tuic", "tag": "T", "server": "tu.example.com", "server_port": 443,
                   "uuid": "u", "password": "pw", "congestion_control": "cubic",
                   "udp_relay_mode": "quic", "udp_over_stream": true,
-                  "zero_rtt_handshake": false, "tls": { "enabled": true, "alpn": ["h3"] } }
+                  "zero_rtt_handshake": false, "heartbeat": "20s",
+                  "max_concurrent_streams": 128,
+                  "tls": { "enabled": true, "alpn": ["h3"] } }
             ]
         }"#;
         let out = parse_singbox_json(json).unwrap();
@@ -2076,7 +2208,26 @@ mod tests {
         assert_eq!(out[0].udp_relay_mode.as_deref(), Some("quic"));
         assert_eq!(out[0].udp_over_stream, Some(true));
         assert_eq!(out[0].zero_rtt_handshake, Some(false));
+        assert_eq!(out[0].heartbeat_interval_ms, Some(20_000));
+        assert_eq!(out[0].max_open_streams, Some(128));
         assert_eq!(out[0].alpn.as_deref(), Some(&["h3".to_string()][..]));
+    }
+
+    #[test]
+    fn tuic_heartbeat_and_limits_reject_invalid_values() {
+        assert_eq!(parse_duration_ms("10s", true), Some(10_000));
+        assert_eq!(parse_duration_ms("1500ms", true), Some(1_500));
+        assert_eq!(parse_duration_ms("10", true), Some(10));
+        assert_eq!(parse_duration_ms("0s", true), None);
+        assert_eq!(parse_duration_ms("forever", true), None);
+
+        let yaml = "proxies:\n  - name: T\n    type: tuic\n    server: tu.example.com\n    port: 443\n    uuid: u\n    password: pw\n    heartbeat-interval: 0\n    max-udp-relay-packet-size: 70000\n    max-open-streams: 0\n    disable-sni: \"maybe\"\n";
+        let out = parse_subscription(yaml);
+        assert_eq!(out.len(), 1, "坏的可选参数不能丢整节点");
+        assert_eq!(out[0].heartbeat_interval_ms, None);
+        assert_eq!(out[0].max_udp_relay_packet_size, None);
+        assert_eq!(out[0].max_open_streams, None);
+        assert_eq!(out[0].disable_sni, None, "拼错的布尔值不能当成 false");
     }
 
     #[test]

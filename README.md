@@ -12,7 +12,7 @@
 
 ## 状态
 
-**P0 ~ P29 全部完成并端到端验证。**
+**P0 ~ P30 全部完成并端到端验证。**
 P22–P29（解析保真、引擎健壮性、数据一致性、隐私脱敏、备份幂等、CI 门禁、大节点库性能等）见
 [`CHANGELOG.md`](CHANGELOG.md)。
 
@@ -76,6 +76,10 @@ P22–P29（解析保真、引擎健壮性、数据一致性、隐私脱敏、�
   sing-box 的 `server_ports` / `hop_interval`；导出到 clash-meta（省略互斥的
   `port`）、sing-box（省略 `server_port`）和 Surge（`port-hopping` +
   `port-hopping-interval`）；间隔统一存秒、最小 5 秒，非法端口列表退回单端口**；状态：✅
+- **P30**；内容：**TUIC 高级参数**：导入/导出心跳间隔（毫秒 ↔ sing-box 时长）、
+  `max-udp-relay-packet-size`、`max-open-streams`（sing-box
+  `max_concurrent_streams`）、`disable-sni`、`fast-open`；非法可选值只丢字段不丢节点，
+  sing-box 没有对应键的参数不硬塞**；状态：✅
 
 ## 架构
 
@@ -629,7 +633,8 @@ None`）节点，避免误删还没来得及测速的节点。
   / gecko）、上下行带宽、ALPN；v2ray-core 无法表示；sing-box 强制 TLS；Surge 用
   `salamander-password=` 单键、只认下行带宽数字
 - **TUIC**；解析：✅；clash-meta：✅；v2ray：—；sing-box：✅；surge：✅；说明：拥塞控制 /
-  UDP 中继模式 / UDP-over-Stream / 0-RTT / ALPN；v2ray-core 无法表示；Surge 导出
+  UDP 中继模式 / UDP-over-Stream / 0-RTT / ALPN / 心跳间隔 / 最大并发流；mihomo
+  另有 UDP relay 包大小、`disable-sni`、`fast-open`；v2ray-core 无法表示；Surge 导出
   `uuid/password/version=5`，QUIC 调优参数无对应键
 - **SOCKS5 /
   HTTP(S)**；解析：✅；clash-meta：✅；v2ray：—；sing-box：✅；surge：✅；说明：HTTP
@@ -651,14 +656,14 @@ None`）节点，避免误删还没来得及测速的节点。
 
 - SS 的 `v2ray-plugin` 只能导出到 clash /
   sing-box；v2ray 与 Surge 不支持该插件，导出时会跳过并打日志（obfs 在 Surge 中可用）。
-- Hysteria2 的 `ports` / `hop-interval`（端口跳跃）与 Gecko 包大小、TUIC 的
-  `heartbeat` / `fast-open` / `disable-sni` / `max-open-streams`
-  等少数调优参数尚未解析。
+- Hysteria2 的 Gecko 包大小（`min_packet_size` / `max_packet_size`）尚未解析。
+- TUIC 的 `max-udp-relay-packet-size` / `disable-sni` / `fast-open` 只有 mihomo
+  有对应键；导出到 sing-box 时跳过这三个参数，不丢节点。
 - sing-box 导出跳过 WireGuard；v2ray 导出跳过 Hysteria2 / TUIC / SOCKS5
   / HTTP / WireGuard / AnyTLS（会打印跳过数量）。
 - WireGuard 目前**只解析不导出**（见上表）：需要 WG 请用上游原始配置，SubHub 不会把它塞进 clash
   / sing-box 订阅。
-- **Surge 侧丢字段**（键位不存在，只丢参数不丢节点）：Hysteria2 的上行带宽、TUIC 的拥塞控制与 UDP 中继模式、`alpn`
+- **Surge 侧丢字段**（键位不存在，只丢参数不丢节点）：Hysteria2 的上行带宽、TUIC 的拥塞控制 / UDP 中继模式 / 心跳 / 最大并发流、`alpn`
   多值（Surge 需要引号包裹，只输出单值）。
 - TUIC 开启 `udp-over-stream` 时不再输出
   `udp-relay-mode`（两者是互斥的 UDP 承载方式，同时给出会让内核忽略其一）。

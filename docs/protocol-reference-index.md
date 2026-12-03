@@ -11,8 +11,9 @@
   `reduce-rtt` / `udp-over-stream`
   命名；链接：<https://wiki.metacubex.one/en/config/proxies/tuic/>
 - **sing-box TUIC**；用途：`congestion_control` / `udp_relay_mode` /
-  `udp_over_stream` / `zero_rtt_handshake` /
-  `tls.alpn`；链接：<https://sing-box.sagernet.org/configuration/outbound/tuic/>
+  `udp_over_stream` / `zero_rtt_handshake` / `heartbeat` /
+  `max_concurrent_streams` / `tls.alpn`；链接：<https://sing-box.sagernet.org/configuration/outbound/tuic/>
+  与 <https://sing-box.sagernet.org/configuration/shared/quic/>
 - **mihomo Hysteria2**；用途：`up` / `down` 字符串、`obfs` /
   `obfs-password`、`ports` /
   `hop-interval`、`alpn`；链接：<https://wiki.metacubex.one/en/config/proxies/hysteria2/>
@@ -74,6 +75,15 @@
   `udp_relay_mode=quic` 冲突，由服务端决定取舍
 - **`zero_rtt_handshake`**；mihomo：`reduce-rtt`；sing-box：`zero_rtt_handshake`；备注：0-RTT；mihomo
   用 reduce-rtt 表达
+- **`heartbeat_interval_ms`**；mihomo：`heartbeat-interval`（毫秒整数）；sing-box：`heartbeat`
+  （带单位时长，如 `"10s"`）；备注：模型统一存毫秒，sing-box 非整秒写 `"1500ms"`
+- **`max_udp_relay_packet_size`**；mihomo：`max-udp-relay-packet-size`（字节）；sing-box：—
+  （没有对应出站字段，跳过该参数不丢节点）；Surge：—
+- **`max_open_streams`**；mihomo：`max-open-streams`；sing-box：
+  `max_concurrent_streams`（QUIC 共享字段）；备注：sing-box 没有 TUIC 专属键名
+- **`disable_sni`**；mihomo：`disable-sni`；sing-box：—；备注：mihomo 会连带跳过证书校验，
+  只按上游原样保留，不主动开启
+- **`fast_open`**；mihomo：`fast-open`；sing-box：—；备注：mihomo 文档标注只在 TUIC v4 分支生效
 - **`alpn`**；mihomo：`alpn`；sing-box：`tls.alpn`；备注：通常 `h3`
 
 ### 2.4 Hysteria2
@@ -185,9 +195,6 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
 - **Hysteria2**；未覆盖字段：`obfs.min_packet_size` / `max_packet_size`（Gecko）；
   原因 / 后续：mihomo 的字段名与 sing-box 的 `obfs` 对象不同，需逐项确认后再补；
   端口跳跃 `ports` / `hop-interval` 已覆盖（模型字段 `ports` / `hop_interval`）
-- **TUIC**；未覆盖字段：`heartbeat-interval` /
-  `heartbeat`、`max_udp_relay_packet_size`、`fast-open`、`disable-sni`、`max-open-streams`；原因
-  / 后续：单位/语义在 mihomo 与 sing-box 间不一致，需逐项转换；不影响主流 TUIC 节点
 - **SS**；未覆盖字段：外部插件（`shadow-tls` /
   `kcptun`）；原因 / 后续：sing-box 需要外部二进制，SubHub 不负责安装；当前仅内置 obfs-local
   / v2ray-plugin
@@ -228,7 +235,10 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
 Gbps`
   → 1000、`500 kbps` → 1）
 - **TUIC
-  高级参数**；测试：`parse::tests::tuic_advanced_fields_parsed_from_uri_clash_and_singbox`；`export::tests::tuic_advanced_fields_exported`
+  高级参数**；测试：
+  `parse::tests::tuic_advanced_fields_parsed_from_uri_clash_and_singbox` /
+  `tuic_heartbeat_and_limits_reject_invalid_values`；`export::tests::tuic_advanced_fields_exported`；
+  指纹：`model::tests::fingerprint_includes_ss_plugin_and_hysteria2_obfs`
 - **TUIC
   UDP 承载互斥**；测试：`export::tests::tuic_udp_over_stream_supersedes_relay_mode`
 - **通用 ALPN**；测试：`export::tests::vless_alpn_exported_to_clash_v2ray_and_singbox`

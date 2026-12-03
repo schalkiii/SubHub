@@ -72,6 +72,12 @@ Tauri v2 桌面壳。
   mihomo 会拒载或只认其中一个；`hop_interval` 统一存秒，最小 5 秒。Surge 用
   `port-hopping="a;b-c"` + `port-hopping-interval=`。非法 `ports` 或过小的
   `hop_interval` 要在导出时退回单端口 / 钳到 5 秒，不要因此丢弃整个节点。
+- **TUIC 心跳单位不能混**：mihomo 的 `heartbeat-interval` 是毫秒整数，
+  sing-box 的 `heartbeat` 是带单位时长（`"10s"` / `"1500ms"`）；模型统一存
+  `heartbeat_interval_ms`。sing-box 的并发流上限叫
+  `max_concurrent_streams`，不是 mihomo 的 `max-open-streams`；
+  `max-udp-relay-packet-size` / `disable-sni` / `fast-open` 只有 mihomo 有键，
+  导出 sing-box 时必须跳过，不能硬塞未知键。
 - **`bind_addr` 只接受 IP 字面量**（不带端口）；启动解析失败必须 fail-closed
   回退 `127.0.0.1` 并打印错误，不要改回 `0.0.0.0`。
 - **自动清理订阅跳过停用项**：`health.enabled == false` 的订阅不得被

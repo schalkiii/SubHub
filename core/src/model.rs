@@ -250,6 +250,24 @@ pub struct Proxy {
     pub udp_over_stream: Option<bool>,
     #[serde(default)]
     pub zero_rtt_handshake: Option<bool>,
+    /// TUIC 心跳间隔。mihomo 的 `heartbeat-interval` 以毫秒计，sing-box 的
+    /// `heartbeat` 是带单位时长；模型统一存毫秒，导出时再转换。
+    #[serde(default)]
+    pub heartbeat_interval_ms: Option<u64>,
+    /// TUIC 单个 UDP relay 包的最大字节数（mihomo 独有字段）。
+    #[serde(default)]
+    pub max_udp_relay_packet_size: Option<u16>,
+    /// TUIC 每条 QUIC 连接允许的最大并发流数。sing-box 对应
+    /// `max_concurrent_streams`。
+    #[serde(default)]
+    pub max_open_streams: Option<u32>,
+    /// TUIC 不发送 TLS SNI（mihomo `disable-sni`）；会连带跳过证书校验，
+    /// 只按上游原样保留，不主动开启。
+    #[serde(default)]
+    pub disable_sni: Option<bool>,
+    /// TUIC 在 QUIC 握手同一飞包里发送代理请求（mihomo `fast-open`）。
+    #[serde(default)]
+    pub fast_open: Option<bool>,
     #[serde(default)]
     pub up_mbps: Option<u64>,
     #[serde(default)]
@@ -433,6 +451,11 @@ impl Proxy {
             udp_relay_mode: None,
             udp_over_stream: None,
             zero_rtt_handshake: None,
+            heartbeat_interval_ms: None,
+            max_udp_relay_packet_size: None,
+            max_open_streams: None,
+            disable_sni: None,
+            fast_open: None,
             up_mbps: None,
             down_mbps: None,
             ports: None,
@@ -1130,6 +1153,21 @@ impl Proxy {
             if let Some(v) = self.zero_rtt_handshake {
                 extra.push(format!("zrtt={}", if v { "1" } else { "0" }));
             }
+            if let Some(ms) = self.heartbeat_interval_ms {
+                extra.push(format!("hb={ms}"));
+            }
+            if let Some(size) = self.max_udp_relay_packet_size {
+                extra.push(format!("murps={size}"));
+            }
+            if let Some(streams) = self.max_open_streams {
+                extra.push(format!("mos={streams}"));
+            }
+            if let Some(v) = self.disable_sni {
+                extra.push(format!("dsni={}", if v { "1" } else { "0" }));
+            }
+            if let Some(v) = self.fast_open {
+                extra.push(format!("fo={}", if v { "1" } else { "0" }));
+            }
         }
         if !extra.is_empty() {
             cred.push('|');
@@ -1641,6 +1679,18 @@ mod tests {
             t1.fingerprint(),
             t2.fingerprint(),
             "TUIC 高级参数必须影响指纹"
+        );
+
+        let mut t3 = t1.clone();
+        t3.heartbeat_interval_ms = Some(10_000);
+        t3.max_udp_relay_packet_size = Some(1252);
+        t3.max_open_streams = Some(100);
+        t3.disable_sni = Some(true);
+        t3.fast_open = Some(true);
+        assert_ne!(
+            t1.fingerprint(),
+            t3.fingerprint(),
+            "TUIC 心跳/包大小/流数/SNI/快速打开必须影响指纹"
         );
     }
 

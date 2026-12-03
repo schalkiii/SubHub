@@ -22,6 +22,11 @@
   （`server_ports` + `hop_interval`，省略 `server_port`）和 Surge
   （`port-hopping` + `port-hopping-interval`）。跳跃间隔统一存秒、最小 5 秒；
   非法端口列表退回单端口而不是丢弃整个节点，旧节点没有这些字段时指纹保持不变。
+- TUIC 高级参数：解析 URI / Clash / sing-box 的 `heartbeat`（统一存毫秒）、
+  `max-udp-relay-packet-size`、`max-open-streams`（sing-box
+  `max_concurrent_streams`）、`disable-sni`、`fast-open`；clash-meta 输出
+  mihomo 原生键名，sing-box 输出 `heartbeat` 与 `max_concurrent_streams`，
+  没有对应键的三个参数不硬塞。非法可选值只丢字段，不丢节点。
 
 ### Fixed
 

@@ -18,6 +18,16 @@ fn normalized_hy2_hop(p: &Proxy) -> Option<u64> {
         .map(|secs| secs.max(5))
 }
 
+/// TUIC 心跳在 sing-box 里是 Go 风格时长，整秒优先写成 `"30s"`，否则保留
+/// 毫秒精度。mihomo 直接收毫秒整数。
+fn format_duration_ms(ms: u64) -> String {
+    if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
 /// Export proxies in the requested format.
 /// Supported: clash-meta (default), clash, v2ray, sing-box, surge, base64.
 ///
@@ -283,6 +293,18 @@ fn to_clash_value(p: &Proxy) -> Value {
             }
             insert_opt_bool(&mut m, "udp-over-stream", p.udp_over_stream);
             insert_opt_bool(&mut m, "reduce-rtt", p.zero_rtt_handshake);
+            if let Some(ms) = p.heartbeat_interval_ms {
+                // mihomo 的 heartbeat-interval 是毫秒整数，不是秒。
+                m.insert(Value::from("heartbeat-interval"), Value::from(ms));
+            }
+            if let Some(size) = p.max_udp_relay_packet_size {
+                m.insert(Value::from("max-udp-relay-packet-size"), Value::from(size));
+            }
+            if let Some(streams) = p.max_open_streams {
+                m.insert(Value::from("max-open-streams"), Value::from(streams));
+            }
+            insert_opt_bool(&mut m, "disable-sni", p.disable_sni);
+            insert_opt_bool(&mut m, "fast-open", p.fast_open);
         }
         ProxyType::AnyTls => {
             // AnyTLS authenticates with a password (not a uuid). It is always
@@ -842,6 +864,13 @@ fn singbox_outbound(p: &Proxy) -> Option<serde_json::Value> {
             }
             if let Some(v) = p.zero_rtt_handshake {
                 o["zero_rtt_handshake"] = json!(v);
+            }
+            if let Some(ms) = p.heartbeat_interval_ms {
+                o["heartbeat"] = json!(format_duration_ms(ms));
+            }
+            if let Some(streams) = p.max_open_streams {
+                // sing-box 把并发流上限放在 QUIC 共享字段里。
+                o["max_concurrent_streams"] = json!(streams);
             }
             o["tls"] = singbox_tls_forced(p);
             Some(o)
@@ -1839,11 +1868,21 @@ mod tests {
         p.udp_relay_mode = Some("quic".into());
         p.udp_over_stream = Some(false);
         p.zero_rtt_handshake = Some(true);
+        p.heartbeat_interval_ms = Some(10_000);
+        p.max_udp_relay_packet_size = Some(1400);
+        p.max_open_streams = Some(64);
+        p.disable_sni = Some(true);
+        p.fast_open = Some(true);
 
         let clash = super::to_clash_meta(std::slice::from_ref(&p));
         assert!(clash.contains("congestion-controller: bbr"), "{clash}");
         assert!(clash.contains("udp-relay-mode: quic"));
         assert!(clash.contains("alpn:"));
+        assert!(clash.contains("heartbeat-interval: 10000"), "{clash}");
+        assert!(clash.contains("max-udp-relay-packet-size: 1400"));
+        assert!(clash.contains("max-open-streams: 64"));
+        assert!(clash.contains("disable-sni: true"));
+        assert!(clash.contains("fast-open: true"));
 
         let sb = super::to_singbox_json(std::slice::from_ref(&p));
         let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
@@ -1851,7 +1890,22 @@ mod tests {
         assert_eq!(o["congestion_control"], "bbr");
         assert_eq!(o["udp_relay_mode"], "quic");
         assert_eq!(o["zero_rtt_handshake"], true);
+        assert_eq!(o["heartbeat"], "10s");
+        assert_eq!(o["max_concurrent_streams"], 64);
+        assert!(
+            o.get("max_udp_relay_packet_size").is_none()
+                && o.get("disable_sni").is_none()
+                && o.get("fast_open").is_none(),
+            "sing-box 没有这三个 TUIC 字段，不能硬塞: {o}"
+        );
         assert_eq!(o["tls"]["alpn"][0], "h3");
+
+        // 非整秒心跳不能丢精度。
+        let mut subsecond = p.clone();
+        subsecond.heartbeat_interval_ms = Some(1_500);
+        let sb = super::to_singbox_json(std::slice::from_ref(&subsecond));
+        let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
+        assert_eq!(sv["outbounds"][0]["heartbeat"], "1500ms");
     }
 
     #[test]
