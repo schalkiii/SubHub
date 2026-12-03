@@ -12,8 +12,8 @@
 
 ## 状态
 
-**P0 ~ P28 全部完成并端到端验证。**
-P22–P28（解析保真、引擎健壮性、数据一致性、隐私脱敏、备份幂等、CI 门禁、大节点库性能等）见
+**P0 ~ P29 全部完成并端到端验证。**
+P22–P29（解析保真、引擎健壮性、数据一致性、隐私脱敏、备份幂等、CI 门禁、大节点库性能等）见
 [`CHANGELOG.md`](CHANGELOG.md)。
 
 - **P0**；内容：导入（批量 / 粘贴）→ 统一节点模型 → 去重合并 → 仪表盘 → 导出；状态：✅
@@ -71,6 +71,11 @@ P22–P28（解析保真、引擎健壮性、数据一致性、隐私脱敏、�
   expire、微秒时间戳、未知类型落到 other、WireGuard 不再进导出）+
   引擎健壮性（端口租约、进程退出后再删临时目录、引擎进程全局上限、取消传播、故障与节点不通可区分）+ 处理器一致性（派生健康计数重算、垃圾粘贴返回
   400、URL 条数上限与 client 复用、导出零多余拷贝）**；状态：✅
+- **P29**；内容：**Hysteria2 端口跳跃（`ports` / `hop-interval`）**：解析
+  URI 的端口列表/范围与 `mport`、Clash YAML 的 `ports` / `hop-interval`、
+  sing-box 的 `server_ports` / `hop_interval`；导出到 clash-meta（省略互斥的
+  `port`）、sing-box（省略 `server_port`）和 Surge（`port-hopping` +
+  `port-hopping-interval`）；间隔统一存秒、最小 5 秒，非法端口列表退回单端口**；状态：✅
 
 ## 架构
 

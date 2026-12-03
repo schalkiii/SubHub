@@ -14,6 +14,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Hysteria2 端口跳跃：解析 URI 的 `host:端口列表/范围` 与 `?mport=`、Clash YAML
+  的 `ports` / `hop-interval`、sing-box 的 `server_ports` / `hop_interval`；
+  导出到 clash-meta（`ports` + `hop-interval`，并省略互斥的 `port`）、sing-box
+  （`server_ports` + `hop_interval`，省略 `server_port`）和 Surge
+  （`port-hopping` + `port-hopping-interval`）。跳跃间隔统一存秒、最小 5 秒；
+  非法端口列表退回单端口而不是丢弃整个节点，旧节点没有这些字段时指纹保持不变。
+
 ### Fixed
 
 - 导出安全：节点名里的控制字符在导出时替换为空格；凭据 / 传输字段含
@@ -249,7 +258,7 @@
 处理器）。结论以单测 + 真实
 `verge-mihomo.exe` 实跑为准。
 
-### Added
+### P28 · Added
 
 - **v2ray / Xray JSON 可导入**：`outbounds[].protocol` +
   `settings.vnext[].users[]` / `settings.servers[]` +

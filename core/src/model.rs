@@ -254,6 +254,15 @@ pub struct Proxy {
     pub up_mbps: Option<u64>,
     #[serde(default)]
     pub down_mbps: Option<u64>,
+    /// Hysteria2 端口跳跃列表，例如 `"443,8443"` / `"20000-50000"`。
+    /// mihomo 用 `ports` 字符串，sing-box 用 `server_ports` 数组；这里是
+    /// 规范化后的逗号分隔形态，导出时再按目标格式转换。
+    #[serde(default)]
+    pub ports: Option<String>,
+    /// Hysteria2 端口跳跃间隔（秒）。mihomo 的 `hop-interval` 与 sing-box
+    /// 的 `hop_interval` 语义一致，统一存秒数；最小 5 秒。
+    #[serde(default)]
+    pub hop_interval: Option<u64>,
 
     // transport / tls
     pub network: Option<String>, // tcp / ws / grpc / h2
@@ -426,6 +435,8 @@ impl Proxy {
             zero_rtt_handshake: None,
             up_mbps: None,
             down_mbps: None,
+            ports: None,
+            hop_interval: None,
             network: None,
             tls: None,
             sni: None,
@@ -1083,6 +1094,12 @@ impl Proxy {
             if let Some(down) = self.down_mbps {
                 extra.push(format!("down={down}"));
             }
+            if let Some(ports) = self.ports.as_deref().filter(|s| !s.is_empty()) {
+                extra.push(format!("ports={}", esc(ports)));
+            }
+            if let Some(hop) = self.hop_interval {
+                extra.push(format!("hop={hop}"));
+            }
         }
         if let Some(alpn) = &self.alpn {
             if !alpn.is_empty() {
@@ -1206,6 +1223,7 @@ impl Proxy {
             self.obfs_password.as_deref(),
             self.congestion_control.as_deref(),
             self.udp_relay_mode.as_deref(),
+            self.ports.as_deref(),
             self.network.as_deref(),
             self.sni.as_deref(),
             self.path.as_deref(),
@@ -1235,6 +1253,40 @@ impl Proxy {
             .and_then(|value| value.as_str())
             .is_some_and(|value| value.chars().any(char::is_control))
     }
+}
+
+/// Normalize a Hysteria2 port-hopping list into the canonical
+/// comma-separated form used by mihomo (`"443,8443"` / `"20000-50000"`).
+///
+/// Returns `None` for anything a client could not use: empty segments,
+/// non-numeric text, port 0, ranges whose start is greater than their end,
+/// or values outside 1..=65535. Both `-` and sing-box's `:` range separators
+/// are accepted and normalized to `-`. Parsers use this to decide whether a
+/// port-hopping list is trustworthy; exporters use it to canonicalize or fall
+/// back to the node's single port instead of dropping an otherwise valid node.
+pub fn normalize_hysteria2_ports(raw: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        if let Some((start, end)) = part.split_once('-').or_else(|| part.split_once(':')) {
+            let start: u16 = start.trim().parse().ok()?;
+            let end: u16 = end.trim().parse().ok()?;
+            if start == 0 || end == 0 || start > end {
+                return None;
+            }
+            parts.push(format!("{start}-{end}"));
+        } else {
+            let port: u16 = part.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            parts.push(port.to_string());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(","))
 }
 
 /// Ciphers mihomo's Shadowsocks outbound can initialize. The list covers the
@@ -1590,6 +1642,37 @@ mod tests {
             t2.fingerprint(),
             "TUIC 高级参数必须影响指纹"
         );
+    }
+
+    #[test]
+    fn fingerprint_includes_hysteria2_port_hopping() {
+        let mut a = Proxy::new("H".into(), ProxyType::Hysteria2, "5.6.7.8".into(), 443);
+        a.password = Some("pw".into());
+        let base = a.fingerprint();
+        a.ports = Some("443,8443".into());
+        let with_ports = a.fingerprint();
+        assert_ne!(base, with_ports, "端口跳跃列表必须影响指纹");
+
+        let mut b = a.clone();
+        b.hop_interval = Some(30);
+        assert_ne!(with_ports, b.fingerprint(), "端口跳跃间隔必须影响指纹");
+
+        let mut c = a.clone();
+        c.hop_interval = Some(30);
+        assert_eq!(b.fingerprint(), c.fingerprint(), "相同跳跃配置必须合并");
+    }
+
+    #[test]
+    fn hysteria2_invalid_port_hopping_does_not_drop_the_node() {
+        let mut p = Proxy::new("H".into(), ProxyType::Hysteria2, "5.6.7.8".into(), 443);
+        p.password = Some("pw".into());
+        assert!(p.is_exportable(), "没有跳跃字段的普通 HY2 节点必须可导出");
+
+        // `ports` / `hop_interval` 是可选调优字段；数据坏了应退回单端口，
+        // 不能因为一个可选字段把本来可用的节点整条丢掉。
+        p.ports = Some("70000".into());
+        p.hop_interval = Some(4);
+        assert!(p.is_exportable(), "非法可选字段不应丢弃整个节点");
     }
 
     #[test]

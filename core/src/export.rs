@@ -1,7 +1,22 @@
-use crate::model::{Proxy, ProxyType};
+use crate::model::{normalize_hysteria2_ports, Proxy, ProxyType};
 use base64::Engine;
 use serde_json::json;
 use serde_yaml::{Mapping, Value};
+
+/// Canonical port list for Hysteria2 exporters. Parsing already normalizes,
+/// but backups and old DB rows may contain whitespace or sing-box's colon
+/// ranges; emitting the canonical form keeps mihomo/Surge valid.
+fn normalized_hy2_ports(p: &Proxy) -> Option<String> {
+    p.ports.as_deref().and_then(normalize_hysteria2_ports)
+}
+
+/// 0 means "unset"; Hysteria2 rejects values below 5 seconds, so clamp bad
+/// backup data instead of dropping the whole node.
+fn normalized_hy2_hop(p: &Proxy) -> Option<u64> {
+    p.hop_interval
+        .filter(|secs| *secs > 0)
+        .map(|secs| secs.max(5))
+}
 
 /// Export proxies in the requested format.
 /// Supported: clash-meta (default), clash, v2ray, sing-box, surge, base64.
@@ -151,7 +166,12 @@ fn to_clash_value(p: &Proxy) -> Value {
     );
     m.insert(Value::from("type"), Value::from(p.type_.as_str()));
     m.insert(Value::from("server"), Value::from(p.server.clone()));
-    m.insert(Value::from("port"), Value::from(p.port));
+    // mihomo treats `port` and `ports` as mutually exclusive for Hysteria2.
+    // When a hopping list is present, emitting both makes the kernel reject
+    // the outbound (or silently prefer one), so omit the single port.
+    if !(p.type_ == ProxyType::Hysteria2 && normalized_hy2_ports(p).is_some()) {
+        m.insert(Value::from("port"), Value::from(p.port));
+    }
 
     match p.type_ {
         ProxyType::Ss => {
@@ -238,6 +258,14 @@ fn to_clash_value(p: &Proxy) -> Value {
             }
             if let Some(down) = p.down_mbps {
                 m.insert(Value::from("down"), Value::from(format!("{down} Mbps")));
+            }
+            if let Some(ports) = normalized_hy2_ports(p) {
+                m.insert(Value::from("ports"), Value::from(ports));
+            }
+            if let Some(hop) = normalized_hy2_hop(p) {
+                // mihomo's field is a string (`"30"` or `"30s"`); a bare YAML
+                // integer is accepted by some builds but not all.
+                m.insert(Value::from("hop-interval"), Value::from(hop.to_string()));
             }
             insert_opt_bool(&mut m, "skip-cert-verify", p.skip_cert_verify);
         }
@@ -768,8 +796,18 @@ fn singbox_outbound(p: &Proxy) -> Option<serde_json::Value> {
         ProxyType::Hysteria2 => {
             o["type"] = json!("hysteria2");
             o["server"] = json!(p.server);
-            o["server_port"] = json!(p.port);
+            // sing-box treats `server_port` and `server_ports` as conflicting;
+            // when hopping is configured only the list is emitted.
+            if let Some(ports) = normalized_hy2_ports(p) {
+                let list: Vec<&str> = ports.split(',').collect();
+                o["server_ports"] = json!(list);
+            } else {
+                o["server_port"] = json!(p.port);
+            }
             o["password"] = json!(p.password.clone().unwrap_or_default());
+            if let Some(hop) = normalized_hy2_hop(p) {
+                o["hop_interval"] = json!(format!("{hop}s"));
+            }
             if let Some(obfs) = &p.obfs {
                 o["obfs"] = json!({
                     "type": obfs,
@@ -1130,6 +1168,15 @@ pub fn to_surge(proxies: &[Proxy]) -> String {
                 }
                 if let Some(down) = p.down_mbps {
                     s.push_str(&format!(", download-bandwidth={down}"));
+                }
+                if let Some(ports) = normalized_hy2_ports(p) {
+                    // Surge uses semicolons and requires the value quoted; the
+                    // primary port above is ignored while hopping is active.
+                    let hopping = ports.replace(',', ";");
+                    s.push_str(&format!(", port-hopping=\"{hopping}\""));
+                    if let Some(hop) = normalized_hy2_hop(p) {
+                        s.push_str(&format!(", port-hopping-interval={hop}"));
+                    }
                 }
                 push_surge_tls(&mut s, p);
                 s
@@ -1854,6 +1901,85 @@ mod tests {
         assert_eq!(o["up_mbps"], 100);
         assert_eq!(o["down_mbps"], 200);
         assert_eq!(o["tls"]["alpn"][0], "h3");
+    }
+
+    #[test]
+    fn hysteria2_port_hopping_exported_to_clash_singbox_and_surge() {
+        let mut p = mk(ProxyType::Hysteria2, "hy.example.com", 443);
+        p.password = Some("pw".into());
+        p.ports = Some("443,8443-8500".into());
+        p.hop_interval = Some(30);
+
+        let clash = super::to_clash_meta(std::slice::from_ref(&p));
+        let cv: serde_yaml::Value = serde_yaml::from_str(&clash).unwrap();
+        let item = cv
+            .get("proxies")
+            .and_then(|v| v.as_sequence())
+            .and_then(|v| v.first())
+            .expect("clash proxy missing");
+        assert!(
+            item.get("port").is_none(),
+            "mihomo 的 port 与 ports 互斥，不能同时输出: {clash}"
+        );
+        assert_eq!(
+            item.get("ports").and_then(|v| v.as_str()),
+            Some("443,8443-8500")
+        );
+        assert_eq!(
+            item.get("hop-interval").and_then(|v| v.as_str()),
+            Some("30")
+        );
+
+        let sb = super::to_singbox_json(std::slice::from_ref(&p));
+        let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
+        let o = &sv["outbounds"][0];
+        assert!(
+            o.get("server_port").is_none(),
+            "sing-box 的 server_port 与 server_ports 冲突: {o}"
+        );
+        assert_eq!(o["server_ports"][0], "443");
+        assert_eq!(o["server_ports"][1], "8443-8500");
+        assert_eq!(o["hop_interval"], "30s");
+
+        let surge = super::to_surge(std::slice::from_ref(&p));
+        assert!(
+            surge.contains("port-hopping=\"443;8443-8500\""),
+            "Surge 需要分号列表并加引号: {surge}"
+        );
+        assert!(
+            surge.contains("port-hopping-interval=30"),
+            "Surge 缺少跳跃间隔: {surge}"
+        );
+    }
+
+    #[test]
+    fn hysteria2_invalid_port_hopping_degrades_to_single_port() {
+        let mut p = mk(ProxyType::Hysteria2, "hy.example.com", 443);
+        p.password = Some("pw".into());
+        p.ports = Some("70000".into());
+        p.hop_interval = Some(2);
+
+        let clash = super::to_clash_meta(std::slice::from_ref(&p));
+        let cv: serde_yaml::Value = serde_yaml::from_str(&clash).unwrap();
+        let item = cv
+            .get("proxies")
+            .and_then(|v| v.as_sequence())
+            .and_then(|v| v.first())
+            .expect("invalid optional ports must not drop the node");
+        assert_eq!(item.get("port").and_then(|v| v.as_u64()), Some(443));
+        assert!(item.get("ports").is_none(), "非法 ports 不能原样导出");
+        assert_eq!(
+            item.get("hop-interval").and_then(|v| v.as_str()),
+            Some("5"),
+            "低于 5 秒的间隔应钳制而不是丢节点"
+        );
+
+        let sb = super::to_singbox_json(std::slice::from_ref(&p));
+        let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
+        let o = &sv["outbounds"][0];
+        assert_eq!(o["server_port"], 443);
+        assert!(o.get("server_ports").is_none());
+        assert_eq!(o["hop_interval"], "5s");
     }
 
     #[test]

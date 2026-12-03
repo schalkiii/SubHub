@@ -84,6 +84,13 @@
 - **`up_mbps`**；mihomo：`up: "100 Mbps"`；sing-box：`up_mbps: 100`；备注：mihomo
   是带单位字符串，sing-box 是数字 Mbps
 - **`down_mbps`**；mihomo：`down: "200 Mbps"`；sing-box：`down_mbps: 200`；备注：同上
+- **`ports`（端口跳跃）**；mihomo：`ports` 字符串（`"443,8443"` /
+  `"20000-50000"`）；sing-box：`server_ports` 数组；Surge：`port-hopping="443;8443-8500"`
+  带分号并加引号；备注：mihomo/sing-box 设了 `ports` 后必须省略单端口
+  `port` / `server_port`
+- **`hop_interval`（跳跃间隔，秒）**；mihomo：`hop-interval` 字符串；sing-box：
+  `hop_interval: "30s"`；Surge：`port-hopping-interval=30`；备注：最小 5 秒，
+  上游更小的值按 5 秒钳制
 - **`alpn`**；mihomo：`alpn`；sing-box：`tls.alpn`；备注：通常 `h3`
 
 ### 2.5 VLESS REALITY
@@ -175,10 +182,9 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
 
 ## 4. 已知未覆盖字段（明确记录，避免误以为“已支持全部”）
 
-- **Hysteria2**；未覆盖字段：`ports` /
-  `hop-interval`（端口跳跃）、`obfs.min_packet_size` /
-  `max_packet_size`（Gecko）；原因 / 后续：mihomo 为字符串端口列表，sing-box 为
-  `server_ports` 数组 + 时长，需专门转换与校验；当前不做静默降级
+- **Hysteria2**；未覆盖字段：`obfs.min_packet_size` / `max_packet_size`（Gecko）；
+  原因 / 后续：mihomo 的字段名与 sing-box 的 `obfs` 对象不同，需逐项确认后再补；
+  端口跳跃 `ports` / `hop-interval` 已覆盖（模型字段 `ports` / `hop_interval`）
 - **TUIC**；未覆盖字段：`heartbeat-interval` /
   `heartbeat`、`max_udp_relay_packet_size`、`fast-open`、`disable-sni`、`max-open-streams`；原因
   / 后续：单位/语义在 mihomo 与 sing-box 间不一致，需逐项转换；不影响主流 TUIC 节点
@@ -190,9 +196,10 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
 - **VLESS（Surge）**；未覆盖字段：整协议；原因 / 后续：Surge 类型表里没有
   `vless`，也没有 `flow=` / REALITY 参数；导出整节点跳过并提示改用 clash-meta /
   sing-box
-- **Hysteria2（Surge）**；未覆盖字段：`up`（上行带宽）、`ports` /
-  `hop-interval`；原因 / 后续：Surge 只有 `download-bandwidth=` 与
-  `port-hopping=`（后者尚未建模）
+- **Hysteria2（Surge）**；未覆盖字段：`up`（上行带宽）、Gecko 的
+  `min_packet_size` / `max_packet_size`；原因 / 后续：Surge 只有
+  `download-bandwidth=`，端口跳跃 `port-hopping=` / `port-hopping-interval=`
+  已覆盖
 - **TUIC（Surge）**；未覆盖字段：`congestion-controller`、`udp-relay-mode`、`udp-over-stream`、`reduce-rtt`；原因
   / 后续：Surge 的 TUIC 行只暴露
   `uuid` / `password` / `version`，其余 QUIC 调参无对应键
@@ -212,6 +219,11 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
   ALPN**；测试：`parse::tests::hysteria2_obfs_parsed_from_uri_and_singbox` /
   `hysteria2_up_down_alpn_parsed`；`export::tests::hysteria2_obfs_exported_to_clash_and_singbox`
   / `hysteria2_up_down_and_alpn_exported`
+- **Hysteria2 端口跳跃**；测试：`parse::tests::hysteria2_port_hopping_parsed_from_uri_clash_and_singbox`
+  / `hysteria2_port_hopping_rejects_invalid_values`；`export::tests::hysteria2_port_hopping_exported_to_clash_singbox_and_surge`
+  / `hysteria2_invalid_port_hopping_degrades_to_single_port`；指纹：
+  `model::tests::fingerprint_includes_hysteria2_port_hopping`；可选字段容错：
+  `model::tests::hysteria2_invalid_port_hopping_does_not_drop_the_node`
 - **带宽单位换算（Gbps/kbps）**；测试：`parse::tests::hysteria2_up_down_alpn_parsed`（`1
 Gbps`
   → 1000、`500 kbps` → 1）

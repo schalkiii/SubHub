@@ -67,6 +67,11 @@ Tauri v2 桌面壳。
   的节点直接跳过。Sparkle 会把 YAML 里的 `\x1F` / `\x7F` 转义还原成原始控制
   字节再校验，只靠 `serde_yaml` 转义不够；上游垃圾订阅里的坏 cipher 也会让
   mihomo 以 `unknown method` 拒载整份配置。
+- **Hysteria2 端口跳跃字段与单端口互斥**：`ports`（mihomo）/ `server_ports`
+  （sing-box）存在时，导出的同一条目不得再带 `port` / `server_port`，否则
+  mihomo 会拒载或只认其中一个；`hop_interval` 统一存秒，最小 5 秒。Surge 用
+  `port-hopping="a;b-c"` + `port-hopping-interval=`。非法 `ports` 或过小的
+  `hop_interval` 要在导出时退回单端口 / 钳到 5 秒，不要因此丢弃整个节点。
 - **`bind_addr` 只接受 IP 字面量**（不带端口）；启动解析失败必须 fail-closed
   回退 `127.0.0.1` 并打印错误，不要改回 `0.0.0.0`。
 - **自动清理订阅跳过停用项**：`health.enabled == false` 的订阅不得被

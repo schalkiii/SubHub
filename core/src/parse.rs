@@ -1,4 +1,4 @@
-use crate::model::{Proxy, ProxyType};
+use crate::model::{normalize_hysteria2_ports, Proxy, ProxyType};
 use base64::Engine;
 use percent_encoding::percent_decode_str;
 use std::collections::HashMap;
@@ -472,14 +472,89 @@ fn parse_mbps(s: &str) -> Option<u64> {
     Some((value.max(0.0) * factor).round() as u64)
 }
 
+/// First concrete port from a normalized Hysteria2 `ports` spec. Used when a
+/// source only provides `ports` / `server_ports` and omits the single `port`
+/// field; mihomo and sing-box both require a usable single-port fallback in
+/// SubHub's unified model even when hopping is enabled.
+fn first_port_from_spec(spec: &str) -> Option<u16> {
+    let first = spec.split(',').next()?.split('-').next()?.trim();
+    first.parse::<u16>().ok().filter(|port| *port > 0)
+}
+
+/// Parse Hysteria2 `hop_interval` values from Clash/sing-box. Accepts bare
+/// numbers (seconds) and Go-style durations (`"30s"`, `"1m"`, `"500ms"`).
+/// Hysteria/mihomo enforce a 5 second floor, so clamp instead of dropping a
+/// node whose upstream config uses a too-small value.
+fn parse_hop_interval_secs(raw: &str) -> Option<u64> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let split = lower
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(lower.len());
+    let value: f64 = lower[..split].parse().ok()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    let unit = lower[split..].trim();
+    let factor = match unit {
+        "" | "s" | "sec" | "secs" => 1.0,
+        "ms" => 0.001,
+        "m" | "min" | "mins" => 60.0,
+        "h" | "hr" | "hrs" => 3600.0,
+        _ => return None,
+    };
+    let secs = (value * factor).round() as u64;
+    (secs > 0).then(|| secs.max(5))
+}
+
+fn yaml_hop_interval(v: &serde_yaml::Value) -> Option<u64> {
+    match v {
+        serde_yaml::Value::Number(n) => n.as_u64().filter(|secs| *secs > 0).map(|secs| secs.max(5)),
+        serde_yaml::Value::String(s) => parse_hop_interval_secs(s),
+        _ => None,
+    }
+}
+
+fn json_hop_interval(v: &serde_json::Value) -> Option<u64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_u64().filter(|secs| *secs > 0).map(|secs| secs.max(5)),
+        serde_json::Value::String(s) => parse_hop_interval_secs(s),
+        _ => None,
+    }
+}
+
+/// sing-box stores `server_ports` as a string or an array of strings.
+fn json_server_ports(v: Option<&serde_json::Value>) -> Option<String> {
+    let v = v?;
+    let raw = match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .or_else(|| item.as_u64().map(|n| n.to_string()))
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => return None,
+    };
+    normalize_hysteria2_ports(&raw)
+}
+
 fn from_clash_value(v: &serde_yaml::Value) -> Option<Proxy> {
     let type_str = as_str(v, "type")?;
     let server = as_str(v, "server")?;
+    // Hysteria2 的 `ports` 与 `port` 互斥；只给端口列表时，用第一个端口作为
+    // 统一模型的单端口兜底，完整列表另存到 `ports`。
+    let ports = as_str(v, "ports").and_then(normalize_hysteria2_ports);
     // Reject out-of-range ports (e.g. 70000) instead of silently truncating to
     // a wrong value via `as u16` — a node with port 0 or >65535 can never connect.
     let port = match port_from_yaml(v.get("port")) {
         Some(p) => p,
-        _ => return None,
+        None => first_port_from_spec(ports.as_deref()?)?,
     };
     let name = as_str(v, "name").unwrap_or(server).to_string();
     let type_ = match type_str.to_lowercase().as_str() {
@@ -548,6 +623,13 @@ fn from_clash_value(v: &serde_yaml::Value) -> Option<Proxy> {
     };
     p.up_mbps = mbps("up");
     p.down_mbps = mbps("down");
+    if type_ == ProxyType::Hysteria2 {
+        p.ports = ports;
+        p.hop_interval = v
+            .get("hop-interval")
+            .or_else(|| v.get("hop_interval"))
+            .and_then(yaml_hop_interval);
+    }
     p.network = as_str(v, "network").map(str::to_string);
     p.tls = v.get("tls").and_then(|x| x.as_bool());
     if type_ == ProxyType::AnyTls {
@@ -623,9 +705,13 @@ fn parse_singbox_json(s: &str) -> Result<Vec<Proxy>, serde_json::Error> {
                 Some(s) => s.to_string(),
                 None => continue,
             };
+            let server_ports = json_server_ports(ob.get("server_ports"));
             let port = match port_from_json(ob.get("server_port")) {
                 Some(p) => p,
-                _ => continue, // skip outbounds without a valid port
+                None => match server_ports.as_deref().and_then(first_port_from_spec) {
+                    Some(p) => p,
+                    None => continue, // skip outbounds without a valid port
+                },
             };
             let name = ob
                 .get("tag")
@@ -692,6 +778,8 @@ fn parse_singbox_json(s: &str) -> Result<Vec<Proxy>, serde_json::Error> {
                 }
                 p.up_mbps = ob.get("up_mbps").and_then(|x| x.as_u64());
                 p.down_mbps = ob.get("down_mbps").and_then(|x| x.as_u64());
+                p.ports = server_ports;
+                p.hop_interval = ob.get("hop_interval").and_then(json_hop_interval);
             }
             if type_ == ProxyType::Tuic {
                 p.congestion_control = ob
@@ -1091,7 +1179,19 @@ struct Auth {
     raw_userinfo: String,
     host: String,
     port: u16,
+    /// Raw multi-port spec after the host (`host:20000-50000`). `port` keeps
+    /// the first usable port so every existing single-port consumer still
+    /// works; only Hysteria2 lifts this into `Proxy::ports`.
+    port_spec: Option<String>,
     query: HashMap<String, String>,
+}
+
+fn extract_multi_port(raw: &str) -> Option<String> {
+    let spec: String = raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '-')
+        .collect();
+    (spec.contains(',') || spec.contains('-')).then_some(spec)
 }
 
 fn split_authority(body: &str) -> Option<Auth> {
@@ -1105,26 +1205,26 @@ fn split_authority(body: &str) -> Option<Auth> {
         Some((raw, h)) => (decode_percent(raw), raw.to_string(), h.to_string()),
         None => (String::new(), String::new(), left.to_string()),
     };
-    let (host, port) = if hostport.starts_with('[') {
+    let (host, port, port_spec) = if hostport.starts_with('[') {
         // ipv6 [::1]:port
         let end = hostport.find(']')?;
         let host = hostport[1..end].to_string();
         // The authority may carry a trailing `/<path>` before the query is
         // stripped (e.g. `anytls://h:56147/?type=...`); tolerate it by parsing
         // only the leading digits of the port field.
-        let port: u16 = hostport[end + 1..]
-            .trim_start_matches(':')
+        let raw_port = hostport[end + 1..].trim_start_matches(':');
+        let port: u16 = raw_port
             .split(|c: char| !c.is_ascii_digit())
             .next()
             .and_then(|s| s.parse().ok())?;
         if port == 0 {
             return None;
         }
-        (host, port)
+        (host, port, extract_multi_port(raw_port))
     } else {
         let mut it = hostport.rsplitn(2, ':');
-        let port: u16 = it
-            .next()?
+        let raw_port = it.next()?;
+        let port: u16 = raw_port
             .split(|c: char| !c.is_ascii_digit())
             .next()
             .and_then(|s| s.parse().ok())?;
@@ -1132,7 +1232,7 @@ fn split_authority(body: &str) -> Option<Auth> {
         if port == 0 {
             return None;
         }
-        (host, port)
+        (host, port, extract_multi_port(raw_port))
     };
     // 键统一小写：`?Type=ws`、`?SNI=x`、`?Security=reality` 这类大写写法在真实
     // 订阅里存在，而读取侧全是小写字面量 —— 精确匹配会静默丢掉传输层/SNI，
@@ -1147,6 +1247,7 @@ fn split_authority(body: &str) -> Option<Auth> {
         raw_userinfo,
         host,
         port,
+        port_spec,
         query,
     })
 }
@@ -1402,6 +1503,22 @@ fn parse_hy2(body: &str, name: Option<String>) -> Option<Proxy> {
     p.alpn = parse_alpn(a.query.get("alpn"));
     p.up_mbps = a.query.get("up").and_then(|v| parse_mbps(v));
     p.down_mbps = a.query.get("down").and_then(|v| parse_mbps(v));
+    // 官方 Hysteria2 把多端口写在 host:port 里；v2rayN 等客户端改写为
+    // `?mport=`。两者都认，统一规范成 mihomo 的 `ports` 字符串。
+    p.ports = a
+        .port_spec
+        .as_deref()
+        .and_then(normalize_hysteria2_ports)
+        .or_else(|| {
+            a.query
+                .get("mport")
+                .and_then(|v| normalize_hysteria2_ports(v))
+        });
+    p.hop_interval = a
+        .query
+        .get("hop-interval")
+        .or_else(|| a.query.get("hop_interval"))
+        .and_then(|v| parse_hop_interval_secs(v));
     p.skip_cert_verify = a
         .query
         .get("insecure")
@@ -1994,6 +2111,72 @@ mod tests {
         assert_eq!(out[0].up_mbps, Some(50));
         assert_eq!(out[0].down_mbps, Some(300));
         assert_eq!(out[0].alpn.as_deref(), Some(&["h3".to_string()][..]));
+    }
+
+    #[test]
+    fn hysteria2_port_hopping_parsed_from_uri_clash_and_singbox() {
+        // 官方 URI 把多端口写在 authority 里；SubHub 只保留第一个端口给统一
+        // 模型的单端口字段，完整列表进入 `ports`。
+        let uri = "hysteria2://pw@hy.example.com:20000-50000,443?hop-interval=15#HY-HOP";
+        let out = parse_subscription(uri);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].port, 20000);
+        assert_eq!(out[0].ports.as_deref(), Some("20000-50000,443"));
+        assert_eq!(out[0].hop_interval, Some(15));
+
+        // v2rayN 写法：authority 仍是单端口，多端口放在 mport。
+        let mport = "hysteria2://pw@hy.example.com:443?mport=5000-6000&hop_interval=30s#M";
+        let out = parse_subscription(mport);
+        assert_eq!(out[0].ports.as_deref(), Some("5000-6000"));
+        assert_eq!(out[0].hop_interval, Some(30));
+
+        // Clash YAML 只给 `ports`、不给 `port` 时也要能导入。
+        let yaml = "proxies:\n  - name: H\n    type: hysteria2\n    server: hy.example.com\n    ports: \"443,8443-8500\"\n    hop-interval: 20\n    password: pw\n";
+        let out = parse_subscription(yaml);
+        assert_eq!(out[0].port, 443);
+        assert_eq!(out[0].ports.as_deref(), Some("443,8443-8500"));
+        assert_eq!(out[0].hop_interval, Some(20));
+
+        // sing-box 的 server_ports 是数组，hop_interval 是带单位的时长。
+        let json = r#"{
+            "outbounds": [
+                { "type": "hysteria2", "tag": "H", "server": "hy.example.com",
+                  "server_ports": ["20000-50000", "443"], "hop_interval": "45s",
+                  "password": "pw", "tls": { "enabled": true } }
+            ]
+        }"#;
+        let out = parse_singbox_json(json).unwrap();
+        assert_eq!(out[0].port, 20000);
+        assert_eq!(out[0].ports.as_deref(), Some("20000-50000,443"));
+        assert_eq!(out[0].hop_interval, Some(45));
+    }
+
+    #[test]
+    fn hysteria2_port_hopping_rejects_invalid_values() {
+        assert_eq!(
+            normalize_hysteria2_ports("443,8443-8500"),
+            Some("443,8443-8500".into())
+        );
+        assert_eq!(
+            normalize_hysteria2_ports(" 443 , 8443 "),
+            Some("443,8443".into())
+        );
+        assert_eq!(
+            normalize_hysteria2_ports("2080:3000"),
+            Some("2080-3000".into()),
+            "sing-box 文档里的冒号区间要归一成连字符"
+        );
+        assert!(normalize_hysteria2_ports("0").is_none());
+        assert!(normalize_hysteria2_ports("70000").is_none());
+        assert!(normalize_hysteria2_ports("5000-4000").is_none());
+        assert!(normalize_hysteria2_ports("443,,8443").is_none());
+        assert_eq!(
+            parse_hop_interval_secs("1s"),
+            Some(5),
+            "低于 5 秒按 5 秒钳制"
+        );
+        assert_eq!(parse_hop_interval_secs("500ms"), Some(5));
+        assert!(parse_hop_interval_secs("forever").is_none());
     }
 
     #[test]
