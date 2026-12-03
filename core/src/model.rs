@@ -1263,16 +1263,22 @@ fn is_known_ss_method(method: &str) -> bool {
         "xchacha20",
         "chacha20-ietf-poly1305",
         "xchacha20-ietf-poly1305",
-        "chacha20-poly1305",
         "chacha8-ietf-poly1305",
         "xchacha8-ietf-poly1305",
         "2022-blake3-aes-128-gcm",
         "2022-blake3-aes-256-gcm",
+        "2022-blake3-aes-128-ccm",
+        "2022-blake3-aes-256-ccm",
         "2022-blake3-chacha20-poly1305",
         "2022-blake3-chacha8-poly1305",
         "lea-128-gcm",
         "lea-192-gcm",
         "lea-256-gcm",
+        "rabbit128-poly1305",
+        "aegis-128l",
+        "aegis-256",
+        "aez-384",
+        "deoxys-ii-256-128",
         "none",
     ];
     METHODS.contains(&method)
@@ -1452,6 +1458,18 @@ mod tests {
         assert!(
             !p.is_exportable(),
             "unknown SS method would make mihomo reject the whole profile"
+        );
+
+        p.method = Some("chacha20-poly1305".into());
+        assert!(
+            !p.is_exportable(),
+            "chacha20-poly1305 is not in mihomo's current cipher set"
+        );
+
+        p.method = Some("rabbit128-poly1305".into());
+        assert!(
+            p.is_exportable(),
+            "mihomo-supported exotic cipher should stay exportable"
         );
 
         p.method = Some("aes-256-gcm".into());
