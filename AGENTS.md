@@ -62,6 +62,11 @@ Tauri v2 桌面壳。
 - **排序缺失值恒沉底**：列表与导出的延迟 / 带宽排序，未测值（`None` 或 NaN/Inf）
   在升序和降序都必须排在最后；统一用 `core::ops::cmp_opt_u64_missing_last` /
   `cmp_opt_f64_missing_last`，禁止对整体排序结果 `reverse()`。
+- **导出 YAML 必须能被客户端直接吞下**：节点名里的控制字符在导出时替换为空格；
+  SS 的 `cipher/method` 只允许 mihomo 支持的方法，凭据 / 传输字段含控制字符
+  的节点直接跳过。Sparkle 会把 YAML 里的 `\x1F` / `\x7F` 转义还原成原始控制
+  字节再校验，只靠 `serde_yaml` 转义不够；上游垃圾订阅里的坏 cipher 也会让
+  mihomo 以 `unknown method` 拒载整份配置。
 - **`bind_addr` 只接受 IP 字面量**（不带端口）；启动解析失败必须 fail-closed
   回退 `127.0.0.1` 并打印错误，不要改回 `0.0.0.0`。
 - **自动清理订阅跳过停用项**：`health.enabled == false` 的订阅不得被

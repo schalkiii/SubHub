@@ -16,6 +16,11 @@
 
 ### Fixed
 
+- 导出安全：节点名里的控制字符在导出时替换为空格；凭据 / 传输字段含
+  控制字符，或 SS 的 `cipher/method` 不是 mihomo 支持的方法时，直接跳过
+  该节点。Sparkle 会把 YAML 的 `\x1F` / `\x7F` 转义还原成原始控制字节再
+  校验，仅靠 YAML 转义不够；上游垃圾订阅里的坏 cipher 也会让 mihomo 以
+  `unknown method` 拒载整份配置。
 - 订阅解析：Clash AnyTLS YAML 不再落成 `Other`；VLESS 省略 `security`
   时按明文处理；Trojan gRPC `serviceName` 不再丢失；sing-box
   HTTP 导出后可重新导入。

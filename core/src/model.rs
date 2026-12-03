@@ -1133,14 +1133,30 @@ impl Proxy {
     /// clash-meta / mihomo export.  Returns `false` when a critical field
     /// (password for SS/Trojan/Hysteria2, uuid for VMess/Vless/TUIC, etc.)
     /// is missing or empty — Clash's profile checker would reject the entry.
+    ///
+    /// Also rejects values containing C0/C1 control characters. YAML can
+    /// escape them as `\x1F`, but clients such as Sparkle unescape the scalar
+    /// while merging and then reject the generated config with
+    /// `yaml: control characters are not allowed`. A control character in a
+    /// credential is corrupt data, not a usable node, so drop the whole node
+    /// instead of trying to preserve it.
     pub fn is_exportable(&self) -> bool {
         let has = |o: &Option<String>| o.as_ref().is_some_and(|s| !s.is_empty());
+        if self.exported_fields_have_control_chars() {
+            return false;
+        }
         match self.type_ {
             // SS 的加密方法可能存于 `cipher`（clash-meta YAML 订阅）或 `method`
             // （SIP002 URI 解析）任一字段，二者满足其一即视为完整。旧代码只读
             // `method` 会把「从 YAML 订阅导入、cipher 有值而 method 为 null」的 SS
             // 节点误判为不完整而丢弃，导致引擎跳过该节点、只能回退 TCP 估计（0.0MB/s）。
-            ProxyType::Ss => has(&self.password) && (has(&self.cipher) || has(&self.method)),
+            //
+            // 方法名还必须属于 mihomo 认识的集合：上游垃圾订阅会把密码/乱码写进
+            // cipher（例如 `Telegramid`、`k]\u{7f}...`）。只检查非空会把这种节点
+            // 原样导出，mihomo 初始化时直接报 `unknown method`，整份配置拒载。
+            ProxyType::Ss => {
+                has(&self.password) && self.ss_method_value().is_some_and(is_known_ss_method)
+            }
             ProxyType::Trojan | ProxyType::AnyTls => has(&self.password),
             ProxyType::Vmess => has(&self.uuid),
             // REALITY without a public key can only be exported as plain TLS,
@@ -1171,6 +1187,95 @@ impl Proxy {
     pub fn is_usable(&self) -> bool {
         self.is_exportable() && self.available != Some(false)
     }
+
+    /// String fields that are written into exported proxy configs. `name` is
+    /// deliberately excluded because the exporter sanitizes it separately;
+    /// every other field must be free of control characters or a client's
+    /// YAML round-trip can fail after unescaping. See [`Self::is_exportable`].
+    fn exported_fields_have_control_chars(&self) -> bool {
+        let fields = [
+            Some(self.server.as_str()),
+            self.uuid.as_deref(),
+            self.cipher.as_deref(),
+            self.flow.as_deref(),
+            self.password.as_deref(),
+            self.method.as_deref(),
+            self.plugin.as_deref(),
+            self.plugin_opts.as_deref(),
+            self.obfs.as_deref(),
+            self.obfs_password.as_deref(),
+            self.congestion_control.as_deref(),
+            self.udp_relay_mode.as_deref(),
+            self.network.as_deref(),
+            self.sni.as_deref(),
+            self.path.as_deref(),
+            self.host.as_deref(),
+            self.service_name.as_deref(),
+            self.fingerprint.as_deref(),
+            self.reality_public_key.as_deref(),
+            self.reality_short_id.as_deref(),
+        ];
+        if fields
+            .into_iter()
+            .flatten()
+            .any(|value| value.chars().any(char::is_control))
+        {
+            return true;
+        }
+        if self
+            .alpn
+            .as_deref()
+            .is_some_and(|items| items.iter().any(|item| item.chars().any(char::is_control)))
+        {
+            return true;
+        }
+        self.extra
+            .as_ref()
+            .and_then(|extra| extra.get("user"))
+            .and_then(|value| value.as_str())
+            .is_some_and(|value| value.chars().any(char::is_control))
+    }
+}
+
+/// Ciphers mihomo's Shadowsocks outbound can initialize. The list covers the
+/// official AEAD / SS-2022 set plus the stream ciphers mihomo still accepts for
+/// compatibility. An unknown name makes mihomo reject the **entire** profile,
+/// so [`Proxy::is_exportable`] must not let one through.
+fn is_known_ss_method(method: &str) -> bool {
+    const METHODS: &[&str] = &[
+        "aes-128-gcm",
+        "aes-192-gcm",
+        "aes-256-gcm",
+        "aes-128-gcm-siv",
+        "aes-256-gcm-siv",
+        "aes-128-ccm",
+        "aes-192-ccm",
+        "aes-256-ccm",
+        "aes-128-ctr",
+        "aes-192-ctr",
+        "aes-256-ctr",
+        "aes-128-cfb",
+        "aes-192-cfb",
+        "aes-256-cfb",
+        "rc4-md5",
+        "chacha20",
+        "chacha20-ietf",
+        "xchacha20",
+        "chacha20-ietf-poly1305",
+        "xchacha20-ietf-poly1305",
+        "chacha20-poly1305",
+        "chacha8-ietf-poly1305",
+        "xchacha8-ietf-poly1305",
+        "2022-blake3-aes-128-gcm",
+        "2022-blake3-aes-256-gcm",
+        "2022-blake3-chacha20-poly1305",
+        "2022-blake3-chacha8-poly1305",
+        "lea-128-gcm",
+        "lea-192-gcm",
+        "lea-256-gcm",
+        "none",
+    ];
+    METHODS.contains(&method)
 }
 
 /// Merge multiple proxy lists, dropping duplicates by fingerprint.
@@ -1322,6 +1427,45 @@ mod tests {
         assert!(
             !c.is_exportable(),
             "SS with neither cipher nor method is incomplete"
+        );
+    }
+
+    #[test]
+    fn is_exportable_rejects_control_characters_and_unknown_ss_methods() {
+        // Upstream free subscriptions sometimes put binary garbage into the
+        // cipher/password fields. YAML can escape a control byte, but Sparkle
+        // unescapes it while merging and then rejects the whole profile with
+        // `yaml: control characters are not allowed`. Such a node must be
+        // dropped before export.
+        let mut p = Proxy::new("bad".into(), ProxyType::Ss, "1.2.3.4".into(), 8388);
+        p.password = Some("pw".into());
+        p.method = Some("aes-256-gcm".into());
+        assert!(p.is_exportable(), "clean SS node should be exportable");
+
+        p.method = Some("k]\u{7f}4Ms".into());
+        assert!(
+            !p.is_exportable(),
+            "cipher containing DEL must not be exportable"
+        );
+
+        p.method = Some("Telegramid".into());
+        assert!(
+            !p.is_exportable(),
+            "unknown SS method would make mihomo reject the whole profile"
+        );
+
+        p.method = Some("aes-256-gcm".into());
+        p.password = Some("pa\u{1f}ss".into());
+        assert!(
+            !p.is_exportable(),
+            "password containing a control character must not be exportable"
+        );
+
+        p.password = Some("pw".into());
+        p.server = "1.2.3.4\ninjected".into();
+        assert!(
+            !p.is_exportable(),
+            "server containing a newline must not be exportable"
         );
     }
 

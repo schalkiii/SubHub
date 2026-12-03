@@ -16,6 +16,7 @@ use serde_yaml::{Mapping, Value};
 /// would make the whole profile fail validation.
 pub fn export_str(proxies: &[Proxy], format: &str) -> String {
     let mut valid = export_filter(proxies);
+    sanitize_names(&mut valid);
     ensure_unique_names(&mut valid);
     match format {
         "v2ray" => to_v2ray_json(&valid),
@@ -41,6 +42,42 @@ pub fn export_filter(proxies: &[Proxy]) -> Vec<Proxy> {
         eprintln!("导出时去除 {removed} 个无效节点（缺必填字段或测速不可用）");
     }
     valid
+}
+
+/// Make a proxy name safe for YAML / JSON / Surge output. Control characters
+/// are replaced with a space; zero-width and bidi format characters are
+/// removed entirely. A name made only of junk falls back to `node`.
+fn sanitize_export_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter_map(|c| {
+            if c.is_control() {
+                Some(' ')
+            } else if matches!(
+                c,
+                '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'
+                    | '\u{feff}'
+            ) {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "node".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_names(proxies: &mut [Proxy]) {
+    for proxy in proxies {
+        proxy.name = sanitize_export_name(&proxy.name);
+    }
 }
 
 /// Clash / v2ray / sing-box / surge all key a node by its (unique) name. Two
@@ -108,7 +145,10 @@ pub fn to_clash_meta(proxies: &[Proxy]) -> String {
 
 fn to_clash_value(p: &Proxy) -> Value {
     let mut m = Mapping::new();
-    m.insert(Value::from("name"), Value::from(p.name.clone()));
+    m.insert(
+        Value::from("name"),
+        Value::from(sanitize_export_name(&p.name)),
+    );
     m.insert(Value::from("type"), Value::from(p.type_.as_str()));
     m.insert(Value::from("server"), Value::from(p.server.clone()));
     m.insert(Value::from("port"), Value::from(p.port));
@@ -119,7 +159,9 @@ fn to_clash_value(p: &Proxy) -> Value {
             // （SIP002 URI 解析）任一字段，二者取非空者作为 clash-meta 的 `cipher`。
             // 旧代码只读 `method`，导致从 YAML 订阅导入的 SS 节点缺失 cipher →
             // mihomo 解析失败 → 引擎测速拿不到真实带宽（显示 0.0MB/s 的 TCP 估计值）。
-            let ss_cipher = p.cipher.clone().or_else(|| p.method.clone());
+            // 与指纹 / 其它导出器共用 `ss_method_value()`，避免两字段都有值时
+            // 校验一个、导出另一个。
+            let ss_cipher = p.ss_method_value().map(str::to_string);
             insert_opt(&mut m, "cipher", &ss_cipher);
             insert_opt(&mut m, "password", &p.password);
             if let Some((name, opts)) = clash_plugin(p) {
@@ -1190,6 +1232,28 @@ mod tests {
 
     fn mk(t: ProxyType, server: &str, port: u16) -> Proxy {
         Proxy::new("node".to_string(), t, server.to_string(), port)
+    }
+
+    #[test]
+    fn export_str_sanitizes_names_and_drops_control_credentials() {
+        let mut good = mk(ProxyType::Ss, "1.1.1.1", 8388);
+        good.name = "line\nbreak".into();
+        good.method = Some("aes-256-gcm".into());
+        good.password = Some("pw".into());
+
+        let mut bad = mk(ProxyType::Ss, "2.2.2.2", 8388);
+        bad.name = "bad".into();
+        bad.method = Some("aes-256-gcm".into());
+        bad.password = Some("p\u{7f}w".into());
+
+        let out = super::export_str(&[good, bad], "clash-meta");
+        assert!(!out.contains('\u{7f}'), "control byte leaked: {out}");
+        assert!(
+            out.contains("name: line break"),
+            "name not sanitized: {out}"
+        );
+        assert!(!out.contains("bad"), "bad node should be dropped: {out}");
+        assert_eq!(out.matches("type: ss").count(), 1, "{out}");
     }
 
     #[test]
