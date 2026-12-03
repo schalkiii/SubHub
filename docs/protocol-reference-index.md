@@ -3,13 +3,15 @@
 > 目的：SubHub 的解析 / 导出字段不是凭印象命名，而是对照 mihomo（Clash.Meta）、sing-box 与 Xray
 > 的公开文档/实现逐项映射。本文是“模型字段 ↔ 各客户端字段”的单一索引，新增协议字段时先在这里登记，再改代码与测试。
 >
-> 参考时间：2026-10-28。客户端版本字段可能继续演进；以对应文档当前版本为准。
+> 参考时间：2026-12-04。客户端版本字段可能继续演进；以对应文档当前版本为准。
 
 ## 1. 参考来源
 
 - **mihomo TUIC**；用途：`congestion-controller` / `udp-relay-mode` /
-  `reduce-rtt` / `udp-over-stream`
-  命名；链接：<https://wiki.metacubex.one/en/config/proxies/tuic/>
+  `reduce-rtt` / `udp-over-stream` / `heartbeat-interval` /
+  `max-udp-relay-packet-size` / `max-open-streams` / `disable-sni` /
+  `fast-open` 命名；链接：
+  <https://wiki.metacubex.one/en/config/proxies/tuic/>
 - **sing-box TUIC**；用途：`congestion_control` / `udp_relay_mode` /
   `udp_over_stream` / `zero_rtt_handshake` / `heartbeat` /
   `max_concurrent_streams` / `tls.alpn`；链接：<https://sing-box.sagernet.org/configuration/outbound/tuic/>
@@ -207,7 +209,7 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
   `min_packet_size` / `max_packet_size`；原因 / 后续：Surge 只有
   `download-bandwidth=`，端口跳跃 `port-hopping=` / `port-hopping-interval=`
   已覆盖
-- **TUIC（Surge）**；未覆盖字段：`congestion-controller`、`udp-relay-mode`、`udp-over-stream`、`reduce-rtt`；原因
+- **TUIC（Surge）**；未覆盖字段：`congestion-controller`、`udp-relay-mode`、`udp-over-stream`、`reduce-rtt`、心跳间隔、最大并发流；原因
   / 后续：Surge 的 TUIC 行只暴露
   `uuid` / `password` / `version`，其余 QUIC 调参无对应键
 - **通用（Surge）**；未覆盖字段：`alpn` 多值；原因 / 后续：Surge 的 `alpn=`
@@ -238,7 +240,7 @@ Gbps`
   高级参数**；测试：
   `parse::tests::tuic_advanced_fields_parsed_from_uri_clash_and_singbox` /
   `tuic_heartbeat_and_limits_reject_invalid_values`；`export::tests::tuic_advanced_fields_exported`；
-  指纹：`model::tests::fingerprint_includes_ss_plugin_and_hysteria2_obfs`
+  指纹：`model::tests::fingerprint_distinguishes_tuic_password`
 - **TUIC
   UDP 承载互斥**；测试：`export::tests::tuic_udp_over_stream_supersedes_relay_mode`
 - **通用 ALPN**；测试：`export::tests::vless_alpn_exported_to_clash_v2ray_and_singbox`

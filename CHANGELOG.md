@@ -4,6 +4,7 @@
 
 ## 版本锚点
 
+- **下一个版本（未发）**；覆盖阶段：P29 – P30；内容见下方 `[Unreleased]`。
 - **v0.2.0**；覆盖阶段：P22 –
   P28（七轮复核与增强：协议保真、数据一致性、隐私脱敏、备份幂等、CI 门禁、大节点库性能、解析层格式保真）；日期：2026-10-28
 - **v0.1.0**；覆盖阶段：P1 – P21.6；日期：2026-08-19
@@ -16,246 +17,74 @@
 
 ### Added
 
-- Hysteria2 端口跳跃：解析 URI 的 `host:端口列表/范围` 与 `?mport=`、Clash YAML
-  的 `ports` / `hop-interval`、sing-box 的 `server_ports` / `hop_interval`；
-  导出到 clash-meta（`ports` + `hop-interval`，并省略互斥的 `port`）、sing-box
-  （`server_ports` + `hop_interval`，省略 `server_port`）和 Surge
-  （`port-hopping` + `port-hopping-interval`）。跳跃间隔统一存秒、最小 5 秒；
-  非法端口列表退回单端口而不是丢弃整个节点，旧节点没有这些字段时指纹保持不变。
-- TUIC 高级参数：解析 URI / Clash / sing-box 的 `heartbeat`（统一存毫秒）、
+- **P29 Hysteria2 端口跳跃**：解析 URI 的 `host:端口列表/范围` 与
+  `?mport=`、Clash YAML 的 `ports` / `hop-interval`、sing-box 的
+  `server_ports` / `hop_interval`；导出到 clash-meta（`ports` +
+  `hop-interval`，省略互斥的 `port`）、sing-box（`server_ports` +
+  `hop_interval`，省略 `server_port`）和 Surge（`port-hopping` +
+  `port-hopping-interval`）。间隔统一存秒、最小 5 秒；非法端口列表
+  退回单端口，旧节点指纹不变。
+- **P30 TUIC 高级参数**：解析并导出 `heartbeat`（统一存毫秒）、
   `max-udp-relay-packet-size`、`max-open-streams`（sing-box
-  `max_concurrent_streams`）、`disable-sni`、`fast-open`；clash-meta 输出
-  mihomo 原生键名，sing-box 输出 `heartbeat` 与 `max_concurrent_streams`，
-  没有对应键的三个参数不硬塞。非法可选值只丢字段，不丢节点。
+  `max_concurrent_streams`）、`disable-sni`、`fast-open`。clash-meta
+  用 mihomo 原生键名；sing-box 只写 `heartbeat` 与
+  `max_concurrent_streams`，没有对应键的三个参数跳过。非法可选值只丢
+  字段，不丢节点。
 
 ### Fixed
 
-- 导出安全：节点名里的控制字符在导出时替换为空格；凭据 / 传输字段含
-  控制字符，或 SS 的 `cipher/method` 不是 mihomo 支持的方法时，直接跳过
-  该节点。Sparkle 会把 YAML 的 `\x1F` / `\x7F` 转义还原成原始控制字节再
-  校验，仅靠 YAML 转义不够；上游垃圾订阅里的坏 cipher 也会让 mihomo 以
-  `unknown method` 拒载整份配置。
-- 订阅解析：Clash AnyTLS YAML 不再落成 `Other`；VLESS 省略 `security`
-  时按明文处理；Trojan gRPC `serviceName` 不再丢失；sing-box
-  HTTP 导出后可重新导入。
-- Clash/VLESS REALITY：握手域名改用 `servername`，修复 mihomo 实测全部 503
-  而 v2rayN 可用的问题。
-- 数据一致性：持久化锁覆盖“取快照 + 写入”，避免旧快照覆盖新快照；SQLite 任一写入失败即回滚整个事务；自动删除节点后同步重算健康计数。
-- 节点指纹：同时转义反斜杠与 `|`，修复 `a|b` 与 `a#b` 碰撞；Trojan
-  gRPC 服务名、ALPN 列表边界、uTLS 指纹、跳过证书校验和 SOCKS/HTTP 用户名
-  均纳入身份，避免结果串用。
-- 桌面端构建：绕过 tauri-build 2.6.3 在 Windows GNU 下的目录回溯 bug，
-  `cargo check -p subhub-app` 恢复可用。
-- 测速：SSE 流 Drop 后标记取消，等待许可后重新检查，取消后不写回部分结果；
-  shared 引擎批次纳入全局进程上限；所有测速轮次串行，避免旧结果覆盖新结果。
-- 测速准确性：sing-box 改用原生 JSON 配置和逐节点探测，不再把 Clash YAML
-  传给 sing-box；HTTP 实测延迟优先于 TCP 延迟；自动删除关闭时也重算健康计数；
-  TCP 超时上限放宽到 5s，减少高延迟节点假阴性。
-- 测速竞态：手动、自动新增/刷新、定时健康检查均在取节点快照前获取测速锁，
-  并持锁至结果落库；完整测速的引擎故障会清为未知，不再保留旧绿。
-- 测速口径：引擎设置在本轮开始时快照，测速中停用引擎不会把 HTTP 失败回退成
-  TCP 判绿；配置引擎但路径不存在或 HTTP 全失败时，摘要可达数为 0、平均延迟为空。
-- sing-box 导出：移除 transport 中非法的 `server_name`；gRPC 无服务名时仍保留
-  transport；Trojan 强制 TLS；AnyTLS 按 sing-box 1.12+ 原生 outbound 导出。
-- sing-box 启动：显式使用 `run -c` 子命令，避免只打印帮助导致整批未实测。
-- 日志安全：订阅解析为 0 节点时不再打印正文，只记录 scheme、host、端口、字节数和格式特征，避免路径 token 或密码进入日志。
-- 第二轮解析与测量：sing-box AnyTLS 可正确往返；DNS 缓存按 `(host, port)`
-  隔离，避免同域名不同端口串用结果；URI userinfo 先拆冒号再百分号解码，密码中的
-  `%3A` 不再被误判为分隔符。
-- 节点身份与过滤：Trojan `flow`、反斜杠和 ALPN 列表边界纳入指纹；带宽下限只
-  使用真实实测值，不再让 TCP 上行估计冒充实测带宽；Surge TUIC 保留 SNI、
-  证书校验、uTLS 和 ALPN。
-- 服务端边界：畸形 `ids` 返回 400，不再静默变成全量测速；不可探测节点补发
-  `skip` 进度，保证 `done == total`；订阅响应读取时按块限长，避免无
-  Content-Length 的响应耗尽内存。
-- 服务端一致性：重复添加订阅合并后重算健康计数；`engine_bin` 拒绝 UNC、
-  目录、非 `.exe` 和无执行权限文件；SQLite 启动读取失败或存在无法恢复的
-  损坏记录时禁用持久化，避免空快照覆盖旧数据库。
-- 端点探测竞态：同一 `host:port` 的并发首次探测共享一次拨号结果，失败也
-  复用；避免重复连接造成延迟不一致和无效超时开销。
-- 测试安全：历史夹具和竞品文档中的真实域名/UUID 改为合成值；端到端脚本默认
-  拒绝运行，必须显式设置 `SUBHUB_TEST_ALLOW=1` 和本机隔离地址。
-- 文档安全：README 明确远程管理令牌、单实例边界和公开 `/sub` 合同，并给出
-  仅本机监听配置。
-- 第三轮解析与身份：Xray 展开全部 `vnext/servers` 与用户组合；TUIC 密码纳入
-  指纹；普通 TLS 的 v2ray 导出保留 uTLS；Surge 凭据统一引用转义并拒绝控制字符。
-- 第三轮测量：DNS 按主机共享一次解析并缓存全部 IP，连接时逐个尝试；取消后
-  已开始节点仍返回结果和进度；NaN/Inf/缺失带宽在速度排序中稳定置底。
-- 第三轮服务端：旧库 `NULL` 摘要按需重写；设置写入串行且失败返回错误；引擎
-  类型只按文件名判断，并支持 `SUBHUB_ENGINE_TYPE` 显式覆盖；无引擎或路径失效时
-  不清空国家/解锁结果。
-- 第三轮启动与访问安全：标准库文件锁保证单实例，第二个实例不会清理首实例
-  引擎或覆盖数据库；远端管理 API 支持 `SUBHUB_ADMIN_TOKEN`，本机免登录，
-  `/sub` 与健康检查保持匿名。
-- 第三轮前端与测试：备份国家码规范化；GitHub token 留空保存不再清除，另设
-  显式清除；Gist 遇不支持过滤时拒绝上传；危险删除增加确认；E2E 增加测试
-  服务标记、空库预检和仅删除本轮数据；SQLite WAL/SHM 加入忽略规则。
-- 第四轮设置安全：`bind_addr` 只接受 IP 字面量（拒绝 `localhost` / 带端口写法），
-  启动解析失败改为 fail-closed 回退 `127.0.0.1` 并打印错误，不再静默监听
-  `0.0.0.0`；`external_host` 拒绝 scheme / 路径 / userinfo，分享网址不再产生
-  `host:3005:3005` 或双层 `http://`。
-- 第四轮统计口径：仪表盘平均 / 最佳延迟、HTTP 延迟与带宽只统计未判死节点，
-  与订阅健康度口径一致，死节点不再污染「最佳值」。
-- 第四轮排序：列表与导出算子在延迟 / TCP 延迟 / HTTP 延迟 / 带宽排序时，未测或
-  非有限值在**升序和降序下都沉底**，降序不再把未测节点顶到最前。
-- 第四轮清理与可观测性：长期无可用节点的自动清理跳过用户停用的订阅；仪表盘
-  「监听地址」提示改为读取真实 `bind_addr`，不再硬编码「已监听 0.0.0.0」。
-- 第四轮健壮性：节点分页对超大 `page` 使用饱和运算（debug 不再 panic）；订阅
-  默认名改用 URL 解析，userinfo / IPv6 不再派生出 `user` / `[`；`status()` 去掉
-  冗余判断；添加订阅只展开一次 base64 输入。
-- 第五轮入口防护：全局 / 单订阅测速、解锁检测、出口地区检测统一限制
-  `timeout_ms <= 60s`、`concurrency <= 64`，避免单个请求长期占用 64 个
-  TCP worker 或引擎进程配额。
-- 第五轮解锁检测：引擎整体失败（`services` 为空）时不再覆盖旧解锁矩阵，
-  响应也回显旧值；解锁 / 出口检测与测速共用 `speedtest_lock`，避免并发
-  争抢引擎进程和覆盖 `last_tested_at`。
-- 第六轮测速回写：单订阅测速、粘贴导入、刷新、定时健康检查只写本轮实际
-  测过的订阅，同指纹节点存在于其他订阅（含停用订阅）时不再被顺带改写或
-  自动移除；全量手动测速仍按 fingerprint 全库回写。
-- 第六轮入口下限：测速 `timeout_ms` 下限 1s，`timeout_ms=0` 不再让整批
-  TCP 探测立即失败并批量计入连续失败。
-- 第六轮命名校验：订阅重命名拒绝控制字符，避免不可见名称进入列表、备份
-  和日志。
+- **导出安全**：节点名里的控制字符替换为空格；凭据 / 传输字段含控制
+  字符，或 SS `cipher/method` 不在 mihomo 白名单时跳过整节点。Sparkle
+  会把 YAML 的 `\x1F` / `\x7F` 还原成原始控制字节再校验，只靠
+  `serde_yaml` 转义不够。
+- **解析保真**：v2ray / Xray JSON、Clash AnyTLS、sing-box AnyTLS / HTTP
+  可往返；VLESS 缺省 `security` 按明文；Trojan gRPC 服务名保留；
+  REALITY 在 mihomo 侧改用 `servername`；SS 的 `method` / `cipher`
+  统一归一；BOM、字符串端口、百分号编码 userinfo、大小写 query 键都能
+  还原；未知类型落到 `other` 并在导出前过滤。
+- **数据一致性**：持久化锁覆盖快照与写入；SQLite 写失败回滚整笔事务并
+  向上返回 500；节点列表变化后先 `health.recompute()` 再落库；旧库
+  摘要按需重写；WAL / SHM 与数据库一起清理。
+- **测速与引擎**：手动、刷新、定时健康检查共用测速锁并串行；回写按
+  `PersistOptions.scope` 限定本轮订阅；`timeout_ms` 钳到 1–60 秒、
+  `concurrency` 不超过 64；引擎进程有全局上限、端口租约和取消传播；
+  sing-box 使用原生 JSON 配置；HTTP 实测延迟优先于 TCP。
+- **管理与访问边界**：除健康检查外的 `/api/*` 要求
+  `X-SubHub-Request: 1`、IP/localhost Host 和同源 Origin；远端管理需
+  `SUBHUB_ADMIN_TOKEN`；`bind_addr` 只接受 IP 字面量，解析失败回退
+  `127.0.0.1`；`proxy-test` 只允许公网 http/https。
+- **输入与桌面端**：订阅名拒绝空名、控制字符和超长值；`engine_bin`
+  拒绝 UNC / 目录 / 非 exe；tauri-build 2.6.3 的 Windows GNU 目录回溯
+  问题已绕过，`cargo check -p subhub-app` 可用。
 
 ### Refactor
 
-- 第四轮结构调整：`server/src/lib.rs` 从 3103 行降到约 1.6k 行，请求 / 响应
-  DTO 移到 `api.rs`，订阅抓取与用量解析移到 `fetch.rs`，测速核心移到
-  `speedtest_core.rs`，单测移到 `tests.rs`；根模块统一重导出，调用方与行为不变。
+- `server/src/lib.rs` 从约 3100 行降到约 1.6k 行；DTO 到 `api.rs`，
+  抓取到 `fetch.rs`，测速核心到 `speedtest_core.rs`，单测到
+  `tests.rs`；调用方与行为不变。
 
 ### Tests
 
-- 新增 AnyTLS YAML、VLESS 缺省安全层、Trojan gRPC、sing-box HTTP 往返、
-  SQLite 回滚、指纹碰撞、日志脱敏、SSE Drop 取消、sing-box 引擎配置、
-  测速串行、HTTP 主延迟和健康计数回归用例。
-- 自动删除测试补充健康计数断言；本地监听测试改为无限 accept 且不 join，避免探测失败时永久挂起。
-- 端到端脚本支持 `SUBHUB_TEST_BASE`，不再固定占用 3005 端口。
-- 第二轮新增 AnyTLS 往返、DNS 端口隔离、百分号编码密码、Trojan flow 指纹、
-  未实测带宽、Surge TUIC、健康计数、畸形 ids、SSE 进度、SQLite 读失败和引擎路径
-  校验回归用例；core/server 测试增至 194 个。
-- 第三轮新增 Xray 2×2 展开、TUIC 密码、普通 TLS uTLS、Surge 注入、DNS 多地址、
-  取消在途结果、非有限排序、旧库摘要、设置写失败、引擎类型、检测保留、远端
-  鉴权和国家码规范化回归；core/server 测试增至 206 个。
-- 第四轮新增监听地址校验 / IPv6 解析、外部地址格式、订阅名 URL 派生、分页
-  溢出、排序缺失值双方向、仪表盘死节点过滤、清理跳过停用订阅回归；E2E 增加
-  `remove_sub_after_days` 清理断言；core/server 测试增至 223 个。
-- 第五轮新增测速参数上限、解锁空结果保留旧矩阵、无旧值时返回空默认的单元
-  测试；core/server 测试增至 226 个。
-- 第六轮新增跨订阅同指纹回写隔离、订阅名控制字符、零超时下限的单元测试；
-  core/server 测试增至 228 个。
-
-### Docs
-
-- 修正 README 状态、重置数据、Windows 构建、测速 API 与引擎回退语义；明确 v2rayN 标准 URI/Base64 与 Xray
-  `outbounds` JSON 的支持边界。
-- 全局设置字段的 7 处同步清单移入 tracked `AGENTS.md`，本地记忆只保留指针。
-- 新增 `docs/AUDIT-REPORT-2026-11-29.md`，记录七维度审计、修复建议和验证结果。
-- 第三轮修正 README 的订阅摘要字段、SSE 事件类型、Xray 展开、远程管理令牌
-  和 E2E 测试模式说明；新增 `docs/AUDIT-REPORT-2026-11-30-R3.md`。
-- 第四轮 README 去掉四段历史审计叙事（归档到 CHANGELOG / AUDIT 报告），补齐
-  `bind_addr`、`external_host`、停用订阅清理语义；新增
-  `docs/AUDIT-REPORT-2026-12-01-R4.md`。
-- 新增 `docs/AUDIT-REPORT-2026-12-01-R5.md`，记录测速入口上限、解锁回退与
-  检测互斥三项修复及验证。
-- 新增 `docs/AUDIT-REPORT-2026-12-01-R6.md`，记录测速回写范围、超时下限与
-  订阅名控制字符三项修复及验证。
+- CI 覆盖 core/server、前端语法、Python flake8、隔离 E2E、Playwright
+  WebUI smoke、Tauri app 检查和 Gitleaks 全历史扫描。
+- E2E 三重隔离：`SUBHUB_TEST_ALLOW=1`、本机 `SUBHUB_TEST_BASE`、服务端
+  `SUBHUB_TEST_MODE=1` 空库。
 
 ### Verification
 
-- 第一轮 `cargo test --locked -p subhub-core -p subhub-server`：182 个测试全部通过。
-- `cargo fmt --all -- --check`：通过。
-- `cargo clippy --workspace --all-targets -- -D warnings`：零警告。
-- `cargo check --locked -p subhub-app`：通过。
-- `cargo build --release -p subhub-app`：通过；从 `target/release` 重启后，
-  jmssub 6/6 节点真实 HTTP 实测可用，主延迟与 HTTP 实测一致。
-- sing-box 1.14.3 真实引擎跑测：jmssub 6/6 节点 HTTP 实测可用，平均 883ms，
-  引擎错误日志为 0。
-- 隔离 DB、端口 3006 的 `docs/test_subhub.py`：ALL CHECKS PASSED。
-- Python/JavaScript 语法检查通过；本轮涉及的全部 Markdown 文档通过
-  markdownlint。
+- 当前 HEAD：`cargo test --workspace --locked` 共 237 通过（173 core +
+  64 server，1 个真实引擎用例 ignored）；clippy 零警告，fmt 干净。
+- 真实 `/sub?format=clash-meta`：61020 字节，C0/DEL 控制字节 0，
+  mihomo `-t` 成功；含 TUIC 高级字段的合成配置也通过 `-t`。
+- 各轮隔离 E2E、真实引擎与浏览器回归的详细记录在
+  `docs/AUDIT-REPORT-*.md` 和 git 历史，不在本表重复累计。
 
-### Verification（第二轮）
+### Docs
 
-- `cargo test --locked -p subhub-core -p subhub-server`：194 个测试全部通过。
-- `cargo clippy --workspace --all-targets -- -D warnings`：零警告；
-  `cargo fmt --all -- --check`、Markdownlint、flake8、Python/JavaScript
-  语法检查全部通过。
-- 隔离 DB、端口 3006 的全量 E2E：`ALL CHECKS PASSED`；无 opt-in 时脚本
-  按预期拒绝运行。
-- 真实订阅副本 + sing-box 1.14.3：jmssub 6/6 节点 HTTP 实测可用，平均
-  748ms，SSE 进度 12/12，畸形 `ids` 返回 400。
-- `cargo build --release --locked -p subhub-app` 通过；从 `target/release`
-  重启桌面端后复测 jmssub：HTTP 成功 6/6，平均 575ms，进度 12/12；端点竞态
-  修复后的最终构建复测为 6/6，平均 852ms，进度 12/12。
-- 新增 `docs/AUDIT-REPORT-2026-11-29-R2.md`，记录七维度结论、18 项问题、
-  修复范围和明确暂做的后续项。
-
-### Verification（第三轮）
-
-- `cargo test --locked -p subhub-core -p subhub-server`：206 个测试全部通过。
-- `cargo clippy --workspace --all-targets -- -D warnings`：零警告；Rust 格式、
-  Markdownlint、flake8、Python/JavaScript 语法检查通过。
-- 隔离 DB、端口 3006 的全量 E2E：`ALL CHECKS PASSED`；重复运行非空测试库时
-  在首次写入前拒绝，订阅数量不变。
-- 第二个服务进程在不同端口启动时立即退出，首个实例继续服务；远端鉴权由
-  axum 集成测试覆盖无令牌、错误令牌、正确令牌、本机与公开路由。
-- 无引擎时国家/解锁结果保留；XSS canary 导入后国家码被清空，节点渲染无脚本
-  执行；Gist 不支持筛选被 `buildSubParams()` 标记为 `unsupported=true`。
-- 内置浏览器面板未附着，点击类交互（token 保存、确认框取消）未做指针实测；
-  相关代码通过语法检查，API 与渲染回归通过。
-- `cargo build --release --locked -p subhub-app` 通过，从 `target/release`
-  重启桌面端后复测 jmssub：HTTP 成功 6/6，平均 714ms，SSE 进度 12/12；最终
-  E2E 后恢复桌面端再测为 6/6，平均 951ms，进度 12/12。
-
-### 后续完善（2026-11-30）
-
-- 引擎取消贯穿单节点与共享批次的启动等待、在途探测和信号量等待；取消后
-  abort delay 请求、回收子进程与临时目录，不再等满 HTTP 超时或引擎启动预算。
-- CI 新增前端 JavaScript、Python flake8、隔离 E2E、Tauri app 检查和 Gitleaks
-  全历史密钥扫描；所有 job 设置超时，E2E 使用临时库与进程清理 trap。
-- 真实 sing-box 取消回归通过；常规测试新增 2 个取消用例，真实引擎用例默认
-  `ignored`，只在显式提供 `SUBHUB_TEST_ENGINE_BIN` 时运行。
-- 内置浏览器真实点击回归通过：token 留空保存不清除；删除确认取消零请求；
-  Gist 不支持筛选时零上传请求并提示原因。
-- 最终隔离 E2E 全部通过；发行版重建重启后 jmssub HTTP 6/6、进度 12/12，
-  最终共享取消修复版平均 508ms。
-
-### 继续审查与完善（2026-11-30）
-
-- 管理 API 增加 Host、Origin、Sec-Fetch-Site 和 `X-SubHub-Request` 门禁，
-  防止 DNS 重绑定与 CSRF；修正 Axum 中间件注册顺序并注入 ConnectInfo。
-- `proxy-test` 只允许公网 http/https 目标，拒绝回环、私网、保留地址和重定向，
-  错误信息不再回显完整 URL。
-- SQLite 写失败返回 500，SSE 停止发送成功汇总；设置多键写入改为单事务，
-  全部成功后才更新内存；Gist 元数据写入纳入持久化锁。
-- 共享 mihomo 使用统一引擎参数构造，改名二进制可通过
-  `SUBHUB_ENGINE_TYPE=mihomo` 正常工作。
-- E2E 增加生产路由安全门禁断言；新增 Playwright WebUI smoke；Gitleaks 改为
-  固定版本 CLI 显式扫描全部 Git 历史。
-- 211 个常规 Rust 测试、Clippy、WebUI smoke、隔离 E2E 和实际安全请求回归通过；
-  发行版重建重启后 jmssub HTTP 6/6、进度 12/12，平均 650ms。
-
-## [安全] 凭据外泄处置（2026-10-28）
-
-- **移除并抹除**：`docs/import_sparkle_subs.py`、`docs/patch_sparkle_names.py`
-  硬编码了私有订阅 token、面板分享链接与个人 Gist 地址，随早期提交进入 public 仓库。脚本本机副本移入 gitignored 的
-  `local/`，仓库侧从 HEAD 与**全部历史**（`git filter-repo --invert-paths`
-  重写全部 commit + `v0.1.0`/`v0.2.0` tag）移除。
-- **第二类**：AnyTLS
-  的三处测试夹具（`core/src/parse.rs`、`core/src/export.rs`）与一处文档引用直接用了**在用的真实节点**（真实密码 +
-  真实域名）。夹具换成合成值（`00000000-0000-4000-8000-000000000001@anytls.example.com`）后，再用
-  `git filter-repo --replace-text`
-  把真实密码与真实域名从全部历史 blob 中替换掉并强推；替换后 159 测试全通过、fmt 与 clippy 清零。
-- **扫描结论**：逐 commit `git grep` 确认泄露面仅这两个路径；GitHub
-  PAT、私钥块、`.env`/secret 类文件在历史与 HEAD 中均无命中。
-- **文档同步**：清理 `README.md` 与 `docs/competitive-analysis-and-plan.md`
-  中对已删脚本的死引用；`AGENTS.md`
-  新增两条红线——「public 仓库禁止提交任何带 token 的订阅地址，一次性脚本放
-  `local/`」与「用户报障原文进测试前必须脱敏」；详情见
-  `docs/AUDIT-REPORT-2026-10-28.md` 第十三节。
-- **仍未闭环**：历史重写不等于凭据失效——实测强推后按**旧 commit SHA**
-  仍能通过 API 取回原文件。forks 为 0，但 GitHub 服务端对象回收需要官方支持工单。**必须在服务商侧轮换那两个订阅 token
-  / 分享链接、改掉个人 Gist 里的同样链接，并更换该 AnyTLS 节点的密码**，这是唯一真正的修复。
+- `README.md` 状态更新到 P0–P30；`AGENTS.md` 增加 Hysteria2 端口跳跃和
+  TUIC 心跳单位硬规则；`docs/protocol-reference-index.md` 补 P29/P30
+  字段映射与测试索引；`docs/competitive-analysis-and-plan.md` 明确标为
+  历史快照。
 
 ## [P28] 第七轮复核增强（解析保真 / 引擎健壮性 / 处理器一致性）
 
@@ -679,31 +508,27 @@ warnings`：0 警告。
 warnings`：0 警告。
 - 隔离 DB 启动 server 后运行 `docs/test_subhub.py` 端到端：ALL CHECKS PASSED。
 
-## [P20] 自动清理无可用订阅 + 配置备份导出导入
+## [安全] 凭据外泄处置（2026-10-28）
 
-### P20 · Added
-
-- **连续 N 天无可用节点自动清理订阅**：新增设置项「无可用天数」（`remove_sub_after_days`，0
-  = 关闭，建议 30）。某订阅连续 N 天没有任何可用节点（即当前无任何
-  `available == Some(true)`
-  节点，且距最后一次有可用节点已超过 N 天）将被自动删除。判定基准为
-  `SubscriptionHealth.last_healthy_at`（在 `persist_results`
-  写出任一可用节点时刷新；从未健康过的订阅回退到
-  `last_checked_at`）。清理在「定时刷新」「节点健康重测」每轮结束时自动执行，也可
-  `POST /api/subscriptions/prune` 手动立即清理。
-- **配置备份导出 / 导入**：设置页新增「配置备份」面板。
-  - `GET /api/settings/export`：导出当前全局设置（代理 / 刷新 / 引擎 / Top-N
-    / 外部访问 /
-    GitHub 账号等）为带下载头的 JSON 文件，便于备份或迁移。出于安全，导出**不含**
-    GitHub token 明文。
-  - `POST /api/settings/import`：接受同一份设置 JSON 做**部分更新**（仅应用提供的字段），可附带
-    `github_token` 写回。设置读写逻辑抽离为 `build_settings_resp` /
-    `apply_settings` 复用，避免与 `GET/POST /api/settings` 行为分叉。
-
-### P20 · Changed
-
-- `SubscriptionHealth` 新增 `last_healthy_at: Option<u64>`
-  字段（随订阅 JSON 快照持久化）。
+- **移除并抹除**：`docs/import_sparkle_subs.py`、`docs/patch_sparkle_names.py`
+  硬编码了私有订阅 token、面板分享链接与个人 Gist 地址，随早期提交进入 public 仓库。脚本本机副本移入 gitignored 的
+  `local/`，仓库侧从 HEAD 与**全部历史**（`git filter-repo --invert-paths`
+  重写全部 commit + `v0.1.0`/`v0.2.0` tag）移除。
+- **第二类**：AnyTLS
+  的三处测试夹具（`core/src/parse.rs`、`core/src/export.rs`）与一处文档引用直接用了**在用的真实节点**（真实密码 +
+  真实域名）。夹具换成合成值（`00000000-0000-4000-8000-000000000001@anytls.example.com`）后，再用
+  `git filter-repo --replace-text`
+  把真实密码与真实域名从全部历史 blob 中替换掉并强推；替换后 159 测试全通过、fmt 与 clippy 清零。
+- **扫描结论**：逐 commit `git grep` 确认泄露面仅这两个路径；GitHub
+  PAT、私钥块、`.env`/secret 类文件在历史与 HEAD 中均无命中。
+- **文档同步**：清理 `README.md` 与 `docs/competitive-analysis-and-plan.md`
+  中对已删脚本的死引用；`AGENTS.md`
+  新增两条红线——「public 仓库禁止提交任何带 token 的订阅地址，一次性脚本放
+  `local/`」与「用户报障原文进测试前必须脱敏」；详情见
+  `docs/AUDIT-REPORT-2026-10-28.md` 第十三节。
+- **仍未闭环**：历史重写不等于凭据失效——实测强推后按**旧 commit SHA**
+  仍能通过 API 取回原文件。forks 为 0，但 GitHub 服务端对象回收需要官方支持工单。**必须在服务商侧轮换那两个订阅 token
+  / 分享链接、改掉个人 Gist 里的同样链接，并更换该 AnyTLS 节点的密码**，这是唯一真正的修复。
 
 ## [P21] 订阅健康度增强：使用量展示 / base64 链接导入 / 回环虚假测速排除
 
@@ -805,6 +630,21 @@ warnings`：0 警告。
   两种路径均能在节点出口健康时下载到 1MB 分片。廉价 / 受限出口节点（Cloudflare 前置、worker 前端、抖动 AWS
   SS 等）仍会测不到，属节点质量问题，正确回退为 TCP 估计值，不再被误标「可用」。
 
+## [P21.5] 修复「仅未测过」漏测无延迟数据的节点
+
+### P21.5 · Fixed
+
+- **「仅未测过」误漏节点**：选「仅未测过」测速时，部分 tcp / http 延迟均为 "—
+  —"（从未拿到延迟数据）的节点未被纳入测试。根因：`apply_mode("untested")` 原以
+  `last_tested_at.is_none()`
+  判定未测过，但这些节点可能已被测速流程跑过（如 TCP-only 节点健康重测、添加时 TCP
+  超时）并被写入时间戳，只是那一轮没产出延迟值——`persist_results`
+  对每个经过的节点都会写
+  `last_tested_at`，导致「有时间戳但无数据」与「已测得数据」被混为一谈。现改为以「确实没有延迟数据」为准（`tcp_latency_ms ==
+None && http_latency_ms == None`），使 UI 上显示 "—
+  —" 的节点必定被「仅未测过」纳入。手动勾选测试不受影响（手动路径不走该过滤）。新增回归测试
+  `apply_mode_untested_catches_data_less_nodes`。
+
 ## [P21.6] 地区列/筛选一致 + 导出按实测出口重命名
 
 ### P21.6 · Fixed
@@ -828,20 +668,31 @@ warnings`：0 警告。
   `region_fixup_renames_other_with_outbound_and_dedups` 与
   `effective_region_prefers_outbound_country`。
 
-## [P21.5] 修复「仅未测过」漏测无延迟数据的节点
+## [P20] 自动清理无可用订阅 + 配置备份导出导入
 
-### P21.5 · Fixed
+### P20 · Added
 
-- **「仅未测过」误漏节点**：选「仅未测过」测速时，部分 tcp / http 延迟均为 "—
-  —"（从未拿到延迟数据）的节点未被纳入测试。根因：`apply_mode("untested")` 原以
-  `last_tested_at.is_none()`
-  判定未测过，但这些节点可能已被测速流程跑过（如 TCP-only 节点健康重测、添加时 TCP
-  超时）并被写入时间戳，只是那一轮没产出延迟值——`persist_results`
-  对每个经过的节点都会写
-  `last_tested_at`，导致「有时间戳但无数据」与「已测得数据」被混为一谈。现改为以「确实没有延迟数据」为准（`tcp_latency_ms ==
-None && http_latency_ms == None`），使 UI 上显示 "—
-  —" 的节点必定被「仅未测过」纳入。手动勾选测试不受影响（手动路径不走该过滤）。新增回归测试
-  `apply_mode_untested_catches_data_less_nodes`。
+- **连续 N 天无可用节点自动清理订阅**：新增设置项「无可用天数」（`remove_sub_after_days`，0
+  = 关闭，建议 30）。某订阅连续 N 天没有任何可用节点（即当前无任何
+  `available == Some(true)`
+  节点，且距最后一次有可用节点已超过 N 天）将被自动删除。判定基准为
+  `SubscriptionHealth.last_healthy_at`（在 `persist_results`
+  写出任一可用节点时刷新；从未健康过的订阅回退到
+  `last_checked_at`）。清理在「定时刷新」「节点健康重测」每轮结束时自动执行，也可
+  `POST /api/subscriptions/prune` 手动立即清理。
+- **配置备份导出 / 导入**：设置页新增「配置备份」面板。
+  - `GET /api/settings/export`：导出当前全局设置（代理 / 刷新 / 引擎 / Top-N
+    / 外部访问 /
+    GitHub 账号等）为带下载头的 JSON 文件，便于备份或迁移。出于安全，导出**不含**
+    GitHub token 明文。
+  - `POST /api/settings/import`：接受同一份设置 JSON 做**部分更新**（仅应用提供的字段），可附带
+    `github_token` 写回。设置读写逻辑抽离为 `build_settings_resp` /
+    `apply_settings` 复用，避免与 `GET/POST /api/settings` 行为分叉。
+
+### P20 · Changed
+
+- `SubscriptionHealth` 新增 `last_healthy_at: Option<u64>`
+  字段（随订阅 JSON 快照持久化）。
 
 ## [P19] 代码审计修复（R1 Round）
 
@@ -1009,6 +860,17 @@ None && http_latency_ms == None`），使 UI 上显示 "—
 prog`）。已改为测速时隐藏该动画条，仅保留确定性进度条；并额外让前端进度只增不减（记录「已见最大
   `done`」与首次确定的 `total`）作为保险。
 
+## [P14] 单节点 YAML 复制（跨客户端 1:1 比对调试）
+
+### P14 · Added
+
+- **「复制节点 YAML」按钮**（节点表每行操作列「Y」）：调用
+  `GET /api/proxy-yaml?fp=<fingerprint>`，返回该节点经 `to_clash_meta`
+  序列化的 clash-meta 配置——与 SubHub 测速引擎、导出**同源同产物**。一键复制到剪贴板，可粘进 clash-verge-rev
+  等客户端直接测同一节点。
+- 用途：当「SubHub 能通、clash-verge 不通」且两侧使用同一 mihomo 二进制时，用这份精确 YAML 在 clash-verge
+  1:1 复现——若通，则分歧在 clash-verge 的订阅预处理/缓存；若仍不通，则提供可复现样本继续排查协议层问题。
+
 ## [P13] 节点多选测速 + 上次测速列 + 可用性对齐 gstatic
 
 ### P13 · Added
@@ -1027,17 +889,6 @@ prog`）。已改为测速时隐藏该动画条，仅保留确定性进度条；
 
 - 消除「假绿」：此前只要 TCP 能连就标为可用，导致「SubHub 显示可达、clash-verge 却测不通」的节点被误判为可用。现引擎已配置时，TCP
   通但协议层（TLS/SNI/传输/代理握手）不通的节点会被正确判为不可用；引擎未配置时才使用裸 TCP 结果。
-
-## [P14] 单节点 YAML 复制（跨客户端 1:1 比对调试）
-
-### P14 · Added
-
-- **「复制节点 YAML」按钮**（节点表每行操作列「Y」）：调用
-  `GET /api/proxy-yaml?fp=<fingerprint>`，返回该节点经 `to_clash_meta`
-  序列化的 clash-meta 配置——与 SubHub 测速引擎、导出**同源同产物**。一键复制到剪贴板，可粘进 clash-verge-rev
-  等客户端直接测同一节点。
-- 用途：当「SubHub 能通、clash-verge 不通」且两侧使用同一 mihomo 二进制时，用这份精确 YAML 在 clash-verge
-  1:1 复现——若通，则分歧在 clash-verge 的订阅预处理/缓存；若仍不通，则提供可复现样本继续排查协议层问题。
 
 ## [P12] 导出质量筛选 + 进度条悬浮常驻
 
