@@ -1,4 +1,4 @@
-use crate::model::{normalize_hysteria2_ports, Proxy, ProxyType};
+use crate::model::{normalize_gecko_packet_sizes, normalize_hysteria2_ports, Proxy, ProxyType};
 use base64::Engine;
 use percent_encoding::percent_decode_str;
 use std::collections::HashMap;
@@ -420,6 +420,14 @@ fn u16_from_yaml(v: Option<&serde_yaml::Value>) -> Option<u16> {
     (1..=65535).contains(&n).then_some(n as u16)
 }
 
+fn u16_from_json(v: Option<&serde_json::Value>) -> Option<u16> {
+    let x = v?;
+    let n = x
+        .as_u64()
+        .or_else(|| x.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+    (1..=65535).contains(&n).then_some(n as u16)
+}
+
 /// TUIC 心跳的 YAML 写法：mihomo 用毫秒整数，也可能有人写成 `"10s"`。
 fn yaml_heartbeat_ms(v: Option<&serde_yaml::Value>) -> Option<u64> {
     match v? {
@@ -724,6 +732,31 @@ fn from_clash_value(v: &serde_yaml::Value) -> Option<Proxy> {
             .get("hop-interval")
             .or_else(|| v.get("hop_interval"))
             .and_then(yaml_hop_interval);
+        p.obfs_min_packet_size = u16_from_yaml(
+            v.get("obfs-min-packet-size")
+                .or_else(|| v.get("obfs_min_packet_size"))
+                .or_else(|| v.get("min_packet_size")),
+        );
+        p.obfs_max_packet_size = u16_from_yaml(
+            v.get("obfs-max-packet-size")
+                .or_else(|| v.get("obfs_max_packet_size"))
+                .or_else(|| v.get("max_packet_size")),
+        );
+        let gecko = p
+            .obfs
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("gecko"))
+            .unwrap_or(false);
+        if gecko {
+            let (min, max) =
+                normalize_gecko_packet_sizes(p.obfs_min_packet_size, p.obfs_max_packet_size);
+            p.obfs_min_packet_size = min;
+            p.obfs_max_packet_size = max;
+        } else {
+            // 这两个键只对 Gecko 有意义；Salamander/无混淆时保留会污染指纹。
+            p.obfs_min_packet_size = None;
+            p.obfs_max_packet_size = None;
+        }
     }
     p.network = as_str(v, "network").map(str::to_string);
     p.tls = v.get("tls").and_then(|x| x.as_bool());
@@ -870,6 +903,24 @@ fn parse_singbox_json(s: &str) -> Result<Vec<Proxy>, serde_json::Error> {
                         .get("password")
                         .and_then(|x| x.as_str())
                         .map(str::to_string);
+                    p.obfs_min_packet_size = u16_from_json(obfs.get("min_packet_size"));
+                    p.obfs_max_packet_size = u16_from_json(obfs.get("max_packet_size"));
+                }
+                let gecko = p
+                    .obfs
+                    .as_deref()
+                    .map(|s| s.eq_ignore_ascii_case("gecko"))
+                    .unwrap_or(false);
+                if gecko {
+                    let (min, max) = normalize_gecko_packet_sizes(
+                        p.obfs_min_packet_size,
+                        p.obfs_max_packet_size,
+                    );
+                    p.obfs_min_packet_size = min;
+                    p.obfs_max_packet_size = max;
+                } else {
+                    p.obfs_min_packet_size = None;
+                    p.obfs_max_packet_size = None;
                 }
                 p.up_mbps = ob.get("up_mbps").and_then(|x| x.as_u64());
                 p.down_mbps = ob.get("down_mbps").and_then(|x| x.as_u64());
@@ -1600,6 +1651,35 @@ fn parse_hy2(body: &str, name: Option<String>) -> Option<Proxy> {
         .get("obfs-password")
         .or_else(|| a.query.get("obfs_password"))
         .cloned();
+    let packet_size = |keys: &[&str]| -> Option<u16> {
+        keys.iter()
+            .find_map(|k| a.query.get(*k))
+            .and_then(|v| v.trim().parse::<u16>().ok())
+    };
+    p.obfs_min_packet_size = packet_size(&[
+        "obfs-min-packet-size",
+        "obfs_min_packet_size",
+        "min_packet_size",
+    ]);
+    p.obfs_max_packet_size = packet_size(&[
+        "obfs-max-packet-size",
+        "obfs_max_packet_size",
+        "max_packet_size",
+    ]);
+    let gecko = p
+        .obfs
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("gecko"))
+        .unwrap_or(false);
+    if gecko {
+        let (min, max) =
+            normalize_gecko_packet_sizes(p.obfs_min_packet_size, p.obfs_max_packet_size);
+        p.obfs_min_packet_size = min;
+        p.obfs_max_packet_size = max;
+    } else {
+        p.obfs_min_packet_size = None;
+        p.obfs_max_packet_size = None;
+    }
     p.alpn = parse_alpn(a.query.get("alpn"));
     p.up_mbps = a.query.get("up").and_then(|v| parse_mbps(v));
     p.down_mbps = a.query.get("down").and_then(|v| parse_mbps(v));
@@ -2158,6 +2238,53 @@ mod tests {
         let out = parse_singbox_json(json).unwrap();
         assert_eq!(out[0].obfs.as_deref(), Some("salamander"));
         assert_eq!(out[0].obfs_password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn hysteria2_gecko_packet_sizes_parsed_from_uri_clash_and_singbox() {
+        let uri = "hysteria2://pw@hy.example.com:443?obfs=gecko&obfs-password=secret&obfs-min-packet-size=600&obfs-max-packet-size=1400#HY-GECKO";
+        let out = parse_subscription(uri);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].obfs.as_deref(), Some("gecko"));
+        assert_eq!(out[0].obfs_min_packet_size, Some(600));
+        assert_eq!(out[0].obfs_max_packet_size, Some(1400));
+
+        let yaml = "proxies:\n  - name: G\n    type: hysteria2\n    server: hy.example.com\n    port: 443\n    password: pw\n    obfs: gecko\n    obfs-password: secret\n    obfs-min-packet-size: 700\n    obfs-max-packet-size: 1500\n";
+        let out = parse_subscription(yaml);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].obfs_min_packet_size, Some(700));
+        assert_eq!(out[0].obfs_max_packet_size, Some(1500));
+
+        let json = r#"{
+            "outbounds": [
+                { "type": "hysteria2", "tag": "G", "server": "hy.example.com", "server_port": 443,
+                  "password": "pw", "tls": { "enabled": true },
+                  "obfs": { "type": "gecko", "password": "secret",
+                            "min_packet_size": 800, "max_packet_size": 1600 } }
+            ]
+        }"#;
+        let out = parse_singbox_json(json).unwrap();
+        assert_eq!(out[0].obfs_min_packet_size, Some(800));
+        assert_eq!(out[0].obfs_max_packet_size, Some(1600));
+    }
+
+    #[test]
+    fn hysteria2_gecko_packet_sizes_drop_invalid_pairs_without_dropping_node() {
+        // 只写 min=1500 会撞上默认 max=1200；整对丢弃，节点仍保留。
+        let uri = "hysteria2://pw@hy.example.com:443?obfs=gecko&obfs-password=secret&obfs-min-packet-size=1500#HY-BAD";
+        let out = parse_subscription(uri);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].obfs.as_deref(), Some("gecko"));
+        assert_eq!(out[0].obfs_min_packet_size, None);
+        assert_eq!(out[0].obfs_max_packet_size, None);
+        assert!(out[0].is_exportable(), "可选包大小非法不应丢掉节点");
+
+        // 非 Gecko 混淆不保留这两个字段，避免污染指纹。
+        let yaml = "proxies:\n  - name: S\n    type: hysteria2\n    server: hy.example.com\n    port: 443\n    password: pw\n    obfs: salamander\n    obfs-password: secret\n    obfs-min-packet-size: 600\n    obfs-max-packet-size: 1400\n";
+        let out = parse_subscription(yaml);
+        assert_eq!(out[0].obfs.as_deref(), Some("salamander"));
+        assert_eq!(out[0].obfs_min_packet_size, None);
+        assert_eq!(out[0].obfs_max_packet_size, None);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 ## 版本锚点
 
-- **下一个版本（未发）**；覆盖阶段：P29 – P30；内容见下方 `[Unreleased]`。
+- **下一个版本（未发）**；覆盖阶段：P29 – P31；内容见下方 `[Unreleased]`。
 - **v0.2.0**；覆盖阶段：P22 –
   P28（七轮复核与增强：协议保真、数据一致性、隐私脱敏、备份幂等、CI 门禁、大节点库性能、解析层格式保真）；日期：2026-10-28
 - **v0.1.0**；覆盖阶段：P1 – P21.6；日期：2026-08-19
@@ -30,6 +30,13 @@
   用 mihomo 原生键名；sing-box 只写 `heartbeat` 与
   `max_concurrent_streams`，没有对应键的三个参数跳过。非法可选值只丢
   字段，不丢节点。
+- **P31 Hysteria2 Gecko 包大小**：解析 URI query（`obfs-min-packet-size`
+  / `obfs-max-packet-size`，兼容下划线写法）、Clash YAML 的
+  `obfs-min-packet-size` / `obfs-max-packet-size`、sing-box 1.14+ 的
+  `obfs.min_packet_size` / `max_packet_size`；导出 clash-meta 与 sing-box
+  的同名整数字段，Surge 没有对应键只丢参数。只对 `obfs=gecko` 生效，
+  默认 512 / 1200，上限 2048；`max < min` 整对丢弃，非法单值只丢该字段，
+  节点本身保留。
 
 ### Fixed
 
@@ -72,19 +79,22 @@
 
 ### Verification
 
-- 当前 HEAD：`cargo test --workspace --locked` 共 237 通过（173 core +
+- 当前 HEAD：`cargo test --workspace --locked` 共 243 通过（179 core +
   64 server，1 个真实引擎用例 ignored）；clippy 零警告，fmt 干净。
 - 真实 `/sub?format=clash-meta`：61020 字节，C0/DEL 控制字节 0，
-  mihomo `-t` 成功；含 TUIC 高级字段的合成配置也通过 `-t`。
+  mihomo `-t` 成功；含 Hysteria2 端口跳跃、TUIC 高级字段和 Gecko
+  包大小的合成配置也通过 `-t`。
+- 隔离 E2E（`docs/test_subhub.py`）全部通过，包含 Gecko 包大小在
+  clash-meta / sing-box 中保留、Surge 不含未知键的断言。
 - 各轮隔离 E2E、真实引擎与浏览器回归的详细记录在
   `docs/AUDIT-REPORT-*.md` 和 git 历史，不在本表重复累计。
 
 ### Docs
 
-- `README.md` 状态更新到 P0–P30；`AGENTS.md` 增加 Hysteria2 端口跳跃和
-  TUIC 心跳单位硬规则；`docs/protocol-reference-index.md` 补 P29/P30
-  字段映射与测试索引；`docs/competitive-analysis-and-plan.md` 明确标为
-  历史快照。
+- `README.md` 状态更新到 P0–P31；`AGENTS.md` 增加 Hysteria2 端口跳跃、
+  TUIC 心跳单位和 Gecko 包大小硬规则；`docs/protocol-reference-index.md`
+  补 P29/P30/P31 字段映射与测试索引；`docs/competitive-analysis-and-plan.md`
+  明确标为历史快照。
 
 ## [P28] 第七轮复核增强（解析保真 / 引擎健壮性 / 处理器一致性）
 

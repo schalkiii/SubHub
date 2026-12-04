@@ -262,6 +262,22 @@ fn to_clash_value(p: &Proxy) -> Value {
             insert_opt(&mut m, "sni", &p.sni);
             insert_opt(&mut m, "obfs", &p.obfs);
             insert_opt(&mut m, "obfs-password", &p.obfs_password);
+            if p.obfs
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("gecko"))
+                .unwrap_or(false)
+            {
+                let (min, max) = crate::model::normalize_gecko_packet_sizes(
+                    p.obfs_min_packet_size,
+                    p.obfs_max_packet_size,
+                );
+                if let Some(min) = min {
+                    m.insert(Value::from("obfs-min-packet-size"), Value::from(min));
+                }
+                if let Some(max) = max {
+                    m.insert(Value::from("obfs-max-packet-size"), Value::from(max));
+                }
+            }
             insert_string_list(&mut m, "alpn", &p.alpn);
             if let Some(up) = p.up_mbps {
                 m.insert(Value::from("up"), Value::from(format!("{up} Mbps")));
@@ -831,10 +847,25 @@ fn singbox_outbound(p: &Proxy) -> Option<serde_json::Value> {
                 o["hop_interval"] = json!(format!("{hop}s"));
             }
             if let Some(obfs) = &p.obfs {
-                o["obfs"] = json!({
-                    "type": obfs,
-                    "password": p.obfs_password.clone().unwrap_or_default(),
-                });
+                let mut obfs_obj = serde_json::Map::new();
+                obfs_obj.insert("type".into(), json!(obfs));
+                obfs_obj.insert(
+                    "password".into(),
+                    json!(p.obfs_password.clone().unwrap_or_default()),
+                );
+                if obfs.eq_ignore_ascii_case("gecko") {
+                    let (min, max) = crate::model::normalize_gecko_packet_sizes(
+                        p.obfs_min_packet_size,
+                        p.obfs_max_packet_size,
+                    );
+                    if let Some(min) = min {
+                        obfs_obj.insert("min_packet_size".into(), json!(min));
+                    }
+                    if let Some(max) = max {
+                        obfs_obj.insert("max_packet_size".into(), json!(max));
+                    }
+                }
+                o["obfs"] = serde_json::Value::Object(obfs_obj);
             }
             if let Some(up) = p.up_mbps {
                 o["up_mbps"] = json!(up);
@@ -1183,7 +1214,8 @@ pub fn to_surge(proxies: &[Proxy]) -> String {
                 );
                 // Surge has no `obfs=` key: the type is implied by the
                 // password key. Bandwidth is a plain number (no ` Mbps`) and
-                // only the download direction has a key.
+                // only the download direction has a key. Gecko packet-size
+                // bounds have no Surge equivalent, so they are left out.
                 if let Some(obfs) = p.obfs.as_deref().filter(|o| !o.is_empty()) {
                     let key = if obfs.eq_ignore_ascii_case("gecko") {
                         "gecko-password"
@@ -1677,6 +1709,68 @@ mod tests {
         let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
         assert_eq!(sv["outbounds"][0]["obfs"]["type"], "salamander");
         assert_eq!(sv["outbounds"][0]["obfs"]["password"], "secret");
+    }
+
+    #[test]
+    fn hysteria2_gecko_packet_sizes_exported_to_clash_and_singbox() {
+        let mut p = mk(ProxyType::Hysteria2, "hy.example.com", 443);
+        p.password = Some("pw".into());
+        p.obfs = Some("gecko".into());
+        p.obfs_password = Some("secret".into());
+        p.obfs_min_packet_size = Some(600);
+        p.obfs_max_packet_size = Some(1400);
+
+        let clash = super::to_clash_meta(std::slice::from_ref(&p));
+        let cv: serde_yaml::Value = serde_yaml::from_str(&clash).unwrap();
+        let item = cv
+            .get("proxies")
+            .and_then(|v| v.as_sequence())
+            .and_then(|v| v.first())
+            .expect("clash proxy missing");
+        assert_eq!(
+            item.get("obfs-min-packet-size").and_then(|v| v.as_u64()),
+            Some(600)
+        );
+        assert_eq!(
+            item.get("obfs-max-packet-size").and_then(|v| v.as_u64()),
+            Some(1400)
+        );
+
+        let sb = super::to_singbox_json(std::slice::from_ref(&p));
+        let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
+        let obfs = &sv["outbounds"][0]["obfs"];
+        assert_eq!(obfs["type"], "gecko");
+        assert_eq!(obfs["min_packet_size"], 600);
+        assert_eq!(obfs["max_packet_size"], 1400);
+
+        // Surge 没有 Gecko 包大小键：只保留 gecko-password，不硬塞未知键。
+        let surge = super::to_surge(std::slice::from_ref(&p));
+        assert!(surge.contains("gecko-password=secret"), "{surge}");
+        assert!(!surge.contains("packet-size"), "{surge}");
+    }
+
+    #[test]
+    fn hysteria2_gecko_packet_sizes_are_ignored_for_salamander_and_invalid_pairs() {
+        let mut p = mk(ProxyType::Hysteria2, "hy.example.com", 443);
+        p.password = Some("pw".into());
+        p.obfs = Some("salamander".into());
+        p.obfs_password = Some("secret".into());
+        p.obfs_min_packet_size = Some(600);
+        p.obfs_max_packet_size = Some(1400);
+        let clash = super::to_clash_meta(std::slice::from_ref(&p));
+        assert!(!clash.contains("obfs-min-packet-size"), "{clash}");
+        assert!(!clash.contains("obfs-max-packet-size"), "{clash}");
+        let sb = super::to_singbox_json(std::slice::from_ref(&p));
+        assert!(!sb.contains("min_packet_size"), "{sb}");
+        assert!(!sb.contains("max_packet_size"), "{sb}");
+
+        // Gecko 但 min > max：导出层也不能写出客户端会拒载的配置。
+        p.obfs = Some("gecko".into());
+        p.obfs_min_packet_size = Some(1500);
+        p.obfs_max_packet_size = Some(1400);
+        let clash = super::to_clash_meta(std::slice::from_ref(&p));
+        assert!(!clash.contains("obfs-min-packet-size"), "{clash}");
+        assert!(!clash.contains("obfs-max-packet-size"), "{clash}");
     }
 
     #[test]

@@ -233,6 +233,14 @@ pub struct Proxy {
     pub obfs: Option<String>,
     #[serde(default)]
     pub obfs_password: Option<String>,
+    /// Hysteria2 Gecko 握手分片的最小/最大线上包大小（字节）。仅
+    /// `obfs=gecko` 生效；mihomo 键为 `obfs-min-packet-size` /
+    /// `obfs-max-packet-size`，sing-box 为 `obfs.min_packet_size` /
+    /// `max_packet_size`。未设置时客户端默认 512 / 1200。
+    #[serde(default)]
+    pub obfs_min_packet_size: Option<u16>,
+    #[serde(default)]
+    pub obfs_max_packet_size: Option<u16>,
 
     // TLS ALPN and QUIC/protocol tuning. Field names follow the model's
     // canonical (mostly sing-box) form; exporters translate to each client:
@@ -446,6 +454,8 @@ impl Proxy {
             plugin_opts: None,
             obfs: None,
             obfs_password: None,
+            obfs_min_packet_size: None,
+            obfs_max_packet_size: None,
             alpn: None,
             congestion_control: None,
             udp_relay_mode: None,
@@ -1111,6 +1121,12 @@ impl Proxy {
                     pw.replace('\\', "\\\\").replace('|', "\\|")
                 ));
             }
+            if let Some(min) = self.obfs_min_packet_size {
+                extra.push(format!("gmin={min}"));
+            }
+            if let Some(max) = self.obfs_max_packet_size {
+                extra.push(format!("gmax={max}"));
+            }
             if let Some(up) = self.up_mbps {
                 extra.push(format!("up={up}"));
             }
@@ -1325,6 +1341,33 @@ pub fn normalize_hysteria2_ports(raw: &str) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join(","))
+}
+
+/// Default Gecko handshake packet bounds used by Hysteria2 clients when the
+/// optional `min_packet_size` / `max_packet_size` fields are absent.
+pub const GECKO_DEFAULT_MIN_PACKET_SIZE: u16 = 512;
+pub const GECKO_DEFAULT_MAX_PACKET_SIZE: u16 = 1200;
+/// Upstream caps the maximum at 2048 bytes.
+pub const GECKO_MAX_PACKET_SIZE_LIMIT: u16 = 2048;
+
+/// Keep only a usable Gecko packet-size pair. Missing values fall back to the
+/// upstream defaults for the cross-check, so `min: 1500` alone is rejected
+/// (the default max is 1200) instead of producing a config the client refuses.
+/// Invalid optional values are dropped; the node itself is never discarded.
+pub fn normalize_gecko_packet_sizes(
+    min: Option<u16>,
+    max: Option<u16>,
+) -> (Option<u16>, Option<u16>) {
+    let in_range = |v: u16| (1..=GECKO_MAX_PACKET_SIZE_LIMIT).contains(&v);
+    let min = min.filter(|v| in_range(*v));
+    let max = max.filter(|v| in_range(*v));
+    let effective_min = min.unwrap_or(GECKO_DEFAULT_MIN_PACKET_SIZE);
+    let effective_max = max.unwrap_or(GECKO_DEFAULT_MAX_PACKET_SIZE);
+    if effective_max < effective_min {
+        (None, None)
+    } else {
+        (min, max)
+    }
 }
 
 /// Ciphers mihomo's Shadowsocks outbound can initialize. The list covers the
@@ -1723,6 +1766,60 @@ mod tests {
         p.ports = Some("70000".into());
         p.hop_interval = Some(4);
         assert!(p.is_exportable(), "非法可选字段不应丢弃整个节点");
+    }
+
+    #[test]
+    fn fingerprint_includes_hysteria2_gecko_packet_sizes() {
+        let mut a = Proxy::new("H".into(), ProxyType::Hysteria2, "5.6.7.8".into(), 443);
+        a.password = Some("pw".into());
+        a.obfs = Some("gecko".into());
+        a.obfs_password = Some("op".into());
+        let base = a.fingerprint();
+
+        a.obfs_min_packet_size = Some(600);
+        let with_min = a.fingerprint();
+        assert_ne!(base, with_min, "Gecko 最小包大小必须影响指纹");
+
+        a.obfs_max_packet_size = Some(1400);
+        let with_both = a.fingerprint();
+        assert_ne!(with_min, with_both, "Gecko 最大包大小必须影响指纹");
+
+        let mut b = a.clone();
+        b.obfs_min_packet_size = Some(700);
+        assert_ne!(with_both, b.fingerprint(), "不同包大小不能合并成同一节点");
+    }
+
+    #[test]
+    fn gecko_packet_sizes_keep_only_valid_pairs() {
+        assert_eq!(
+            normalize_gecko_packet_sizes(Some(600), Some(1400)),
+            (Some(600), Some(1400))
+        );
+        assert_eq!(
+            normalize_gecko_packet_sizes(None, None),
+            (None, None),
+            "缺省时交给客户端用 512/1200，不凭空写值"
+        );
+        assert_eq!(
+            normalize_gecko_packet_sizes(Some(1500), None),
+            (None, None),
+            "只写 min=1500 会撞上默认 max=1200，必须整对丢弃"
+        );
+        assert_eq!(
+            normalize_gecko_packet_sizes(Some(1500), Some(1400)),
+            (None, None),
+            "max 小于 min 的整对无效"
+        );
+        assert_eq!(
+            normalize_gecko_packet_sizes(Some(600), Some(3000)),
+            (Some(600), None),
+            "超上限的 max 单独丢弃，保留合法的 min"
+        );
+        assert_eq!(
+            normalize_gecko_packet_sizes(Some(0), Some(300)),
+            (None, None),
+            "0 和低于默认 min 的 max 都不能保留"
+        );
     }
 
     #[test]

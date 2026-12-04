@@ -78,6 +78,11 @@ Tauri v2 桌面壳。
   `max_concurrent_streams`，不是 mihomo 的 `max-open-streams`；
   `max-udp-relay-packet-size` / `disable-sni` / `fast-open` 只有 mihomo 有键，
   导出 sing-box 时必须跳过，不能硬塞未知键。
+- **Hysteria2 Gecko 包大小只对 `obfs=gecko` 生效**：mihomo 是
+  `obfs-min-packet-size` / `obfs-max-packet-size`，sing-box 1.14+ 是
+  `obfs.min_packet_size` / `max_packet_size`；默认 512 / 1200，上限 2048。
+  `max < min` 的整对丢弃，非法单值只丢该字段，不能因此丢掉节点；非 Gecko
+  混淆不得保留这两个字段。
 - **`bind_addr` 只接受 IP 字面量**（不带端口）；启动解析失败必须 fail-closed
   回退 `127.0.0.1` 并打印错误，不要改回 `0.0.0.0`。
 - **自动清理订阅跳过停用项**：`health.enabled == false` 的订阅不得被

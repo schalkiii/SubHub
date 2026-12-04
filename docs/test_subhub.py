@@ -561,17 +561,39 @@ def main():
             )
         },
     )
+    call(
+        "/api/import",
+        {
+            "content": (
+                "hysteria2://pw@127.0.0.1:3005?obfs=gecko"
+                "&obfs-password=secret&obfs-min-packet-size=600"
+                "&obfs-max-packet-size=1400#HY-GECKO"
+            )
+        },
+    )
     clash_all = call("/api/export", {"format": "clash-meta"})["content"]
     assert "plugin: obfs" in clash_all, "clash 缺少 SS 插件"
     assert "obfs: salamander" in clash_all, "clash 缺少 HY2 obfs"
+    assert "obfs-min-packet-size: 600" in clash_all, (
+        "clash 缺少 HY2 Gecko 最小包大小"
+    )
+    assert "obfs-max-packet-size: 1400" in clash_all, (
+        "clash 缺少 HY2 Gecko 最大包大小"
+    )
     sb_all = call("/api/export", {"format": "sing-box"})["content"]
     assert '"plugin_opts"' in sb_all and "obfs-local" in sb_all
     assert '"salamander"' in sb_all
+    assert '"min_packet_size": 600' in sb_all, (
+        "sing-box 缺少 HY2 Gecko 最小包大小"
+    )
+    assert '"max_packet_size": 1400' in sb_all, (
+        "sing-box 缺少 HY2 Gecko 最大包大小"
+    )
     v2_all = call("/api/export", {"format": "v2ray"})["content"]
     assert "SS-PLUGIN" not in v2_all, "v2ray 不应导出 SS 插件节点"
     assert "HY-OBFS" not in v2_all, "v2ray 不应导出 hysteria2 节点"
     print(
-        "  ✅ SS plugin / HY2 obfs survive clash/sing-box "
+        "  ✅ SS plugin / HY2 obfs+Gecko packet sizes survive clash/sing-box "
         "and are skipped by v2ray"
     )
 
@@ -589,6 +611,13 @@ def main():
         f"surge 缺少 hysteria2 行: {hy_lines}"
     )
     assert "salamander-password=secret" in hy_lines[0], hy_lines[0]
+    gecko_lines = [line for line in sg_all.splitlines() if "HY-GECKO" in line]
+    assert gecko_lines and "gecko-password=secret" in gecko_lines[0], (
+        f"surge 缺少 hysteria2 gecko 行: {gecko_lines}"
+    )
+    assert "packet-size" not in gecko_lines[0], (
+        "surge 没有 Gecko 包大小键，不能硬塞未知参数"
+    )
     ss_lines = [line for line in sg_all.splitlines() if "SS-PLUGIN" in line]
     assert ss_lines and "obfs=http" in ss_lines[0], (
         f"surge 缺少 SS obfs: {ss_lines}"

@@ -17,10 +17,11 @@
   `max_concurrent_streams` / `tls.alpn`；链接：<https://sing-box.sagernet.org/configuration/outbound/tuic/>
   与 <https://sing-box.sagernet.org/configuration/shared/quic/>
 - **mihomo Hysteria2**；用途：`up` / `down` 字符串、`obfs` /
-  `obfs-password`、`ports` /
-  `hop-interval`、`alpn`；链接：<https://wiki.metacubex.one/en/config/proxies/hysteria2/>
+  `obfs-password`、`obfs-min-packet-size` / `obfs-max-packet-size`（Gecko）、
+  `ports` / `hop-interval`、`alpn`；链接：<https://wiki.metacubex.one/en/config/proxies/hysteria2/>
 - **sing-box Hysteria2**；用途：`up_mbps` / `down_mbps` 数字、`obfs.type` /
-  `obfs.password`、`tls.alpn`；链接：<https://sing-box.sagernet.org/configuration/outbound/hysteria2/>
+  `obfs.password`、`obfs.min_packet_size` / `max_packet_size`（1.14+，Gecko）、
+  `tls.alpn`；链接：<https://sing-box.sagernet.org/configuration/outbound/hysteria2/>
 - **sing-box Shadowsocks**；用途：`plugin`: `obfs-local` /
   `v2ray-plugin`；`plugin_opts`
   为分号分隔字符串；链接：<https://sing-box.sagernet.org/configuration/outbound/shadowsocks/>
@@ -93,6 +94,14 @@
 - **`obfs`**；mihomo：`obfs`（`salamander` /
   `gecko`）；sing-box：`obfs.type`；备注：空 = 关闭
 - **`obfs_password`**；mihomo：`obfs-password`；sing-box：`obfs.password`；备注：—
+- **`obfs_min_packet_size` / `obfs_max_packet_size`（Gecko）**；mihomo：
+  `obfs-min-packet-size` / `obfs-max-packet-size` 整数；sing-box 1.14+：
+  `obfs.min_packet_size` / `obfs.max_packet_size` 整数；Surge：—（无对应键）；
+  备注：只对 `obfs=gecko` 生效，默认 512 / 1200，最大值上限 2048；
+  `max < min` 的整对丢弃，非法单值只丢该字段，不丢节点；URI query 用
+  `obfs-min-packet-size` / `obfs-max-packet-size`，兼容下划线与
+  `min_packet_size` / `max_packet_size` 写法；键名按 mihomo v1.19.29
+  源码 `adapter/outbound/hysteria2.go` 核对
 - **`up_mbps`**；mihomo：`up: "100 Mbps"`；sing-box：`up_mbps: 100`；备注：mihomo
   是带单位字符串，sing-box 是数字 Mbps
 - **`down_mbps`**；mihomo：`down: "200 Mbps"`；sing-box：`down_mbps: 200`；备注：同上
@@ -194,9 +203,6 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
 
 ## 4. 已知未覆盖字段（明确记录，避免误以为“已支持全部”）
 
-- **Hysteria2**；未覆盖字段：`obfs.min_packet_size` / `max_packet_size`（Gecko）；
-  原因 / 后续：mihomo 的字段名与 sing-box 的 `obfs` 对象不同，需逐项确认后再补；
-  端口跳跃 `ports` / `hop-interval` 已覆盖（模型字段 `ports` / `hop_interval`）
 - **SS**；未覆盖字段：外部插件（`shadow-tls` /
   `kcptun`）；原因 / 后续：sing-box 需要外部二进制，SubHub 不负责安装；当前仅内置 obfs-local
   / v2ray-plugin
@@ -205,10 +211,9 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
 - **VLESS（Surge）**；未覆盖字段：整协议；原因 / 后续：Surge 类型表里没有
   `vless`，也没有 `flow=` / REALITY 参数；导出整节点跳过并提示改用 clash-meta /
   sing-box
-- **Hysteria2（Surge）**；未覆盖字段：`up`（上行带宽）、Gecko 的
-  `min_packet_size` / `max_packet_size`；原因 / 后续：Surge 只有
+- **Hysteria2（Surge）**；未覆盖字段：`up`（上行带宽）；原因 / 后续：Surge 只有
   `download-bandwidth=`，端口跳跃 `port-hopping=` / `port-hopping-interval=`
-  已覆盖
+  已覆盖；Gecko 包大小没有对应键，只丢参数不丢节点
 - **TUIC（Surge）**；未覆盖字段：`congestion-controller`、`udp-relay-mode`、`udp-over-stream`、`reduce-rtt`、心跳间隔、最大并发流；原因
   / 后续：Surge 的 TUIC 行只暴露
   `uuid` / `password` / `version`，其余 QUIC 调参无对应键
@@ -228,6 +233,13 @@ Surge 的类型关键字是**封闭集合**：`ss` / `snell` / `vmess` / `trojan
   ALPN**；测试：`parse::tests::hysteria2_obfs_parsed_from_uri_and_singbox` /
   `hysteria2_up_down_alpn_parsed`；`export::tests::hysteria2_obfs_exported_to_clash_and_singbox`
   / `hysteria2_up_down_and_alpn_exported`
+- **Hysteria2 Gecko 包大小**；测试：
+  `parse::tests::hysteria2_gecko_packet_sizes_parsed_from_uri_clash_and_singbox`
+  / `hysteria2_gecko_packet_sizes_drop_invalid_pairs_without_dropping_node`；
+  `export::tests::hysteria2_gecko_packet_sizes_exported_to_clash_and_singbox` /
+  `hysteria2_gecko_packet_sizes_are_ignored_for_salamander_and_invalid_pairs`；
+  指纹：`model::tests::fingerprint_includes_hysteria2_gecko_packet_sizes`；
+  范围校验：`model::tests::gecko_packet_sizes_keep_only_valid_pairs`
 - **Hysteria2 端口跳跃**；测试：`parse::tests::hysteria2_port_hopping_parsed_from_uri_clash_and_singbox`
   / `hysteria2_port_hopping_rejects_invalid_values`；`export::tests::hysteria2_port_hopping_exported_to_clash_singbox_and_surge`
   / `hysteria2_invalid_port_hopping_degrades_to_single_port`；指纹：
