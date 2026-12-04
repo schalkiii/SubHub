@@ -43,6 +43,8 @@ jobs:
         run: cargo llvm-cov --locked -p subhub-core -p subhub-server --lcov --output-path lcov.info
       - name: Coverage summary
         run: cargo llvm-cov report --summary-only
+      - name: Coverage gate
+        run: python3 scripts/coverage_gate.py lcov.info
       - name: Upload lcov
         uses: actions/upload-artifact@v4
         with:
