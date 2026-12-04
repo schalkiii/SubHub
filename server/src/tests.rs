@@ -789,6 +789,23 @@ async fn read_only_api_routes_are_wired_and_return_ok() {
             "GET {path} 应返回 200，实际 {}",
             response.status()
         );
+        if matches!(path, "/api/health" | "/api/settings" | "/api/proxies") {
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            match path {
+                "/api/health" => assert_eq!(json["status"], "ok", "健康检查必须报 ok"),
+                "/api/settings" => {
+                    assert_eq!(json["bind_addr"], "127.0.0.1", "默认监听地址");
+                }
+                "/api/proxies" => {
+                    assert_eq!(json["total"], 0, "空库没有节点");
+                    assert_eq!(json["items"].as_array().map(Vec::len), Some(0));
+                }
+                _ => {}
+            }
+        }
     }
 }
 

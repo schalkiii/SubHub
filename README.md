@@ -12,7 +12,7 @@
 
 ## 状态
 
-**P0 ~ P31 全部完成并端到端验证。**
+**P0 ~ P32 全部完成并端到端验证。**
 P22–P31（解析保真、引擎健壮性、数据一致性、隐私脱敏、备份幂等、CI 门禁、大节点库性能等）见
 [`CHANGELOG.md`](CHANGELOG.md)。
 
@@ -86,6 +86,9 @@ P22–P31（解析保真、引擎健壮性、数据一致性、隐私脱敏、�
   `min_packet_size` / `max_packet_size`（默认 512 / 1200，上限 2048），导出
   clash-meta 与 sing-box；只对 `obfs=gecko` 生效，Surge 无对应键只丢参数，
   非法整对丢弃但不丢节点**；状态：✅
+- **P32**；内容：**覆盖率门禁**：CI 新增 `coverage` job（`cargo-llvm-cov`），
+  core 行覆盖率下限 90%、core + server 合计下限 70%，lcov 作为构建产物上传；
+  `build_router` 抽出后生产启动与 HTTP 测试共用同一份路由**；状态：✅
 
 ## 架构
 
@@ -821,11 +824,17 @@ Hetzner 分片（当前版本默认关闭带宽探测）—— 这些探测目�
 
 - CI：`.github/workflows/ci.yml`，在 push / PR 时运行 core/server 测试、Clippy、
   rustfmt、前端 JavaScript 语法、Python flake8、隔离 E2E、Playwright WebUI
-  smoke、Tauri app 检查和 Gitleaks 全历史密钥扫描。
+  smoke、Tauri app 检查和 Gitleaks 全历史密钥扫描；`coverage` job 用
+  `cargo-llvm-cov` 统计 core + server 行覆盖率，低于 core 90% 或合计 70%
+  直接失败，`lcov.info` 以 `coverage-lcov` 产物上传。
 - 数据写入失败时，管理 API 返回 500 且不会发送测速成功汇总；后台任务只记录
   错误。设置页的多字段修改在一个 SQLite 事务中全部成功后才更新内存。
 - 本地检查：`cargo fmt --all -- --check && cargo clippy --workspace --all-targets
 -- -D warnings && cargo test -p subhub-core -p subhub-server`。
+- 本地覆盖率：`cargo llvm-cov --locked -p subhub-core -p subhub-server --lcov
+--output-path lcov.info && python scripts/coverage_gate.py lcov.info`（需要
+  `cargo-llvm-cov` 与 `llvm-tools-preview`；Windows GNU 工具链无法产出覆盖率，
+  用 Linux 或 CI 跑）。
 - 协议字段参考与映射：[`docs/protocol-reference-index.md`](docs/protocol-reference-index.md)。
 - 端到端脚本：`docs/test_subhub.py`。为避免误删真实订阅，脚本默认拒绝运行；
   必须显式设置 `SUBHUB_TEST_ALLOW=1`、本机隔离地址 `SUBHUB_TEST_BASE`，并只在

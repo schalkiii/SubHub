@@ -4,7 +4,7 @@
 
 ## 版本锚点
 
-- **下一个版本（未发）**；覆盖阶段：P29 – P31；内容见下方 `[Unreleased]`。
+- **下一个版本（未发）**；覆盖阶段：P29 – P32；内容见下方 `[Unreleased]`。
 - **v0.2.0**；覆盖阶段：P22 –
   P28（七轮复核与增强：协议保真、数据一致性、隐私脱敏、备份幂等、CI 门禁、大节点库性能、解析层格式保真）；日期：2026-10-28
 - **v0.1.0**；覆盖阶段：P1 – P21.6；日期：2026-08-19
@@ -37,6 +37,11 @@
   的同名整数字段，Surge 没有对应键只丢参数。只对 `obfs=gecko` 生效，
   默认 512 / 1200，上限 2048；`max < min` 整对丢弃，非法单值只丢该字段，
   节点本身保留。
+- **P32 覆盖率门禁**：CI 新增 `coverage` job，用 `cargo-llvm-cov` 统计
+  core + server 行覆盖率并上传 `lcov.info`。`scripts/coverage_gate.py`
+  设两道下限：core 90%，core + server 合计 70%。`server/src/lib.rs` 抽出
+  `build_router`，生产启动与 HTTP 测试共用同一份路由；新增只读路由、
+  设置写入、未知 ID 变更、空批量导入测试。
 
 ### Fixed
 
@@ -73,14 +78,17 @@
 ### Tests
 
 - CI 覆盖 core/server、前端语法、Python flake8、隔离 E2E、Playwright
-  WebUI smoke、Tauri app 检查和 Gitleaks 全历史扫描。
+  WebUI smoke、Tauri app 检查和 Gitleaks 全历史扫描；新增覆盖率 job，
+  低于 core 90% 或合计 70% 直接失败。
 - E2E 三重隔离：`SUBHUB_TEST_ALLOW=1`、本机 `SUBHUB_TEST_BASE`、服务端
   `SUBHUB_TEST_MODE=1` 空库。
 
 ### Verification
 
-- 当前 HEAD：`cargo test --workspace --locked` 共 243 通过（179 core +
-  64 server，1 个真实引擎用例 ignored）；clippy 零警告，fmt 干净。
+- 当前 HEAD：`cargo test --workspace --locked` 共 247 通过（179 core +
+  68 server，1 个真实引擎用例 ignored）；clippy 零警告，fmt 干净。
+- 覆盖率：core 92.64%（6070/6552），core + server 74.30%（8457/11382）；
+  两道下限分别为 90% 和 70%，CI 运行 `47249162525` 全部 job 通过。
 - 真实 `/sub?format=clash-meta`：61020 字节，C0/DEL 控制字节 0，
   mihomo `-t` 成功；含 Hysteria2 端口跳跃、TUIC 高级字段和 Gecko
   包大小的合成配置也通过 `-t`。
@@ -91,10 +99,10 @@
 
 ### Docs
 
-- `README.md` 状态更新到 P0–P31；`AGENTS.md` 增加 Hysteria2 端口跳跃、
-  TUIC 心跳单位和 Gecko 包大小硬规则；`docs/protocol-reference-index.md`
-  补 P29/P30/P31 字段映射与测试索引；`docs/competitive-analysis-and-plan.md`
-  明确标为历史快照。
+- `README.md` 状态更新到 P0–P32；`AGENTS.md` 增加 Hysteria2 端口跳跃、
+  TUIC 心跳单位、Gecko 包大小和覆盖率门禁硬规则；
+  `docs/protocol-reference-index.md` 补 P29/P30/P31 字段映射与测试索引；
+  `docs/competitive-analysis-and-plan.md` 明确标为历史快照。
 
 ## [P28] 第七轮复核增强（解析保真 / 引擎健壮性 / 处理器一致性）
 
