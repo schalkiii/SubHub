@@ -123,8 +123,36 @@ async fn remote_admin_requires_token_but_public_routes_stay_open() {
         .header("x-subhub-request", "1")
         .body(Body::empty())
         .unwrap();
-    let local = app.oneshot(local_request).await.unwrap();
+    let local = app.clone().oneshot(local_request).await.unwrap();
     assert_eq!(local.status(), axum::http::StatusCode::OK);
+
+    let origin_request = |origin: &str| {
+        axum::http::Request::builder()
+            .uri("/api/private")
+            .extension(remote)
+            .header(axum::http::header::HOST, "127.0.0.1:3005")
+            .header("x-subhub-request", "1")
+            .header(axum::http::header::AUTHORIZATION, "Bearer secret")
+            .header(axum::http::header::ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let wrong_port = app
+        .clone()
+        .oneshot(origin_request("http://127.0.0.1:9999"))
+        .await
+        .unwrap();
+    assert_eq!(
+        wrong_port.status(),
+        axum::http::StatusCode::FORBIDDEN,
+        "同主机不同端口不是同源"
+    );
+    let same_port = app
+        .clone()
+        .oneshot(origin_request("http://127.0.0.1:3005"))
+        .await
+        .unwrap();
+    assert_eq!(same_port.status(), axum::http::StatusCode::OK);
 
     let disabled = Router::new()
         .route("/api/private", get(|| async { "ok" }))
@@ -140,6 +168,35 @@ async fn remote_admin_requires_token_but_public_routes_stay_open() {
         disabled.status(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     );
+}
+
+#[test]
+fn same_origin_authority_requires_host_and_port() {
+    assert!(super::same_origin_authority(
+        "http://127.0.0.1:3005",
+        "127.0.0.1:3005"
+    ));
+    assert!(super::same_origin_authority(
+        "https://LOCALHOST:3005",
+        "localhost:3005"
+    ));
+    assert!(super::same_origin_authority(
+        "http://[::1]:3005",
+        "[::1]:3005"
+    ));
+    assert!(!super::same_origin_authority(
+        "http://127.0.0.1:9999",
+        "127.0.0.1:3005"
+    ));
+    assert!(!super::same_origin_authority(
+        "http://localhost:3005",
+        "127.0.0.1:3005"
+    ));
+    assert!(!super::same_origin_authority(
+        "http://127.0.0.1:3005/x",
+        "127.0.0.1:3005"
+    ));
+    assert!(!super::same_origin_authority("null", "127.0.0.1:3005"));
 }
 
 #[test]
@@ -807,6 +864,110 @@ async fn read_only_api_routes_are_wired_and_return_ok() {
             }
         }
     }
+}
+
+async fn response_json(response: axum::response::Response) -> serde_json::Value {
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn paste_import_rename_and_delete_round_trip() {
+    use axum::http::{Method, StatusCode};
+    use tower::util::ServiceExt;
+
+    let app = test_app();
+
+    let empty = app
+        .clone()
+        .oneshot(local_json_request(
+            Method::POST,
+            "/api/import",
+            serde_json::json!({ "content": "" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+
+    // 回环地址的节点会被测速流程直接跳过，不会访问外网。
+    let content = "ss://aes-256-gcm:pass@127.0.0.1:8388#本地节点";
+    let imported = app
+        .clone()
+        .oneshot(local_json_request(
+            Method::POST,
+            "/api/import",
+            serde_json::json!({ "content": content, "name": "粘贴测试" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(imported.status(), StatusCode::OK);
+    let imported = response_json(imported).await;
+    assert_eq!(imported["added"], 1);
+    assert_eq!(imported["total"], 1);
+    assert_eq!(imported["subscriptions"], 2);
+
+    let list = app
+        .clone()
+        .oneshot(local_request(Method::GET, "/api/subscriptions"))
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let list = response_json(list).await;
+    let items = list.as_array().expect("订阅列表必须是数组");
+    let item = items
+        .iter()
+        .find(|item| item["name"] == "粘贴测试")
+        .expect("刚导入的订阅必须在列表里");
+    let id = item["id"].as_str().unwrap().to_string();
+    assert_eq!(item["source"], "pasted");
+
+    let renamed = app
+        .clone()
+        .oneshot(local_json_request(
+            Method::PATCH,
+            &format!("/api/subscriptions/{id}"),
+            serde_json::json!({ "name": "重命名后的订阅" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(renamed.status(), StatusCode::OK);
+    let renamed = response_json(renamed).await;
+    assert_eq!(renamed["status"], "ok");
+    assert_eq!(renamed["name"], "重命名后的订阅");
+
+    let missing = app
+        .clone()
+        .oneshot(local_json_request(
+            Method::PATCH,
+            "/api/subscriptions/sub_missing",
+            serde_json::json!({ "name": "不存在" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let deleted = app
+        .clone()
+        .oneshot(local_request(
+            Method::DELETE,
+            &format!("/api/subscriptions/{id}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let deleted = response_json(deleted).await;
+    assert_eq!(deleted["subscriptions"], 1);
+
+    let deleted_again = app
+        .oneshot(local_request(
+            Method::DELETE,
+            &format!("/api/subscriptions/{id}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted_again.status(), StatusCode::NOT_FOUND);
 }
 
 fn local_json_request(

@@ -122,13 +122,23 @@ fn safe_api_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok()
 }
 
-fn same_origin_host(origin: &str, host: &str) -> bool {
-    let authority = origin
+/// Compare the `Origin` authority with the request `Host` authority.
+///
+/// Same-origin means scheme + host + port. We cannot verify the scheme here
+/// (the server may sit behind a reverse proxy), but the authority must match
+/// byte-for-byte after case folding: comparing only the hostname would accept
+/// `Origin: http://127.0.0.1:9999` for a request on port 3005.
+fn same_origin_authority(origin: &str, host_header: &str) -> bool {
+    let Some(authority) = origin
         .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"));
-    authority
-        .and_then(authority_host)
-        .is_some_and(|origin_host| origin_host.eq_ignore_ascii_case(host))
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if authority.is_empty() || authority.contains(&['/', '?', '#', '@'][..]) {
+        return false;
+    }
+    authority.eq_ignore_ascii_case(host_header.trim())
 }
 
 async fn admin_auth(
@@ -141,12 +151,14 @@ async fn admin_auth(
     if path == "/api/health" || !path.starts_with("/api/") {
         return next.run(request).await;
     }
-    let host = request
+    let host_header = request
         .headers()
         .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(authority_host);
-    let Some(host) = host.filter(|host| safe_api_host(host)) else {
+        .and_then(|value| value.to_str().ok());
+    let Some(host_header) = host_header else {
+        return (StatusCode::FORBIDDEN, "拒绝缺少 Host 的管理请求").into_response();
+    };
+    let Some(_host) = authority_host(host_header).filter(|host| safe_api_host(host)) else {
         return (StatusCode::FORBIDDEN, "拒绝非本机 Host 的管理请求").into_response();
     };
     if request
@@ -166,7 +178,7 @@ async fn admin_auth(
             .headers()
             .get(header::ORIGIN)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|origin| !same_origin_host(origin, &host))
+            .is_some_and(|origin| !same_origin_authority(origin, host_header))
     {
         return (StatusCode::FORBIDDEN, "拒绝跨站管理请求").into_response();
     }

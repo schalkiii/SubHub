@@ -930,7 +930,10 @@ impl Proxy {
                 let matches = t == code
                     || (t.len() > code.len()
                         && t.starts_with(code)
-                        && !t[code.len()..].chars().next().unwrap().is_alphabetic());
+                        && t[code.len()..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| !c.is_alphabetic()));
                 if matches {
                     return region.to_string();
                 }
@@ -1919,6 +1922,20 @@ mod tests {
         );
         assert_eq!(
             Proxy::new("ruse-node".into(), ProxyType::Vmess, "1.2.3.4".into(), 443).region(),
+            "OTHER"
+        );
+    }
+
+    #[test]
+    fn region_non_ascii_suffix_does_not_panic() {
+        // 2 字母码后直接跟数字再跟中文时，后缀首字符不是字母，应命中；
+        // 切片必须落在 UTF-8 边界上，不能因为字符宽度不同而 panic。
+        assert_eq!(
+            Proxy::new("cn1节点".into(), ProxyType::Vmess, "1.2.3.4".into(), 443).region(),
+            "CN"
+        );
+        assert_eq!(
+            Proxy::new("cna节点".into(), ProxyType::Vmess, "1.2.3.4".into(), 443).region(),
             "OTHER"
         );
     }
