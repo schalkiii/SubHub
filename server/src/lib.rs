@@ -1545,48 +1545,9 @@ pub async fn run_server() -> bool {
         });
     }
 
-    let app = Router::new()
-        .route("/api/health", get(health))
-        .route("/api/subscriptions", get(list_subscriptions))
-        .route("/api/subscriptions", post(add_subscriptions))
-        .route("/api/subscriptions/:id", delete(delete_subscription))
-        .route("/api/subscriptions/:id", patch(rename_subscription))
-        .route("/api/subscriptions/:id/refresh", post(refresh_subscription))
-        .route(
-            "/api/subscriptions/:id/speedtest",
-            get(speedtest_subscription),
-        )
-        .route("/api/subscriptions/export", get(export_subscriptions))
-        .route("/api/subscriptions/import", post(import_subscriptions))
-        .route("/api/subscriptions/prune", post(prune_subscriptions))
-        .route("/api/import", post(import_raw))
-        .route("/api/proxies", get(list_proxies))
-        .route("/api/proxies/delete", post(delete_proxy))
-        .route("/api/dashboard", get(dashboard))
-        .route("/api/trends", get(trends))
-        .route("/api/settings", get(get_settings))
-        .route("/api/settings", post(set_settings))
-        .route("/api/settings/export", get(export_settings))
-        .route("/api/settings/import", post(import_settings))
-        .route("/api/export", post(merge_export))
-        .route("/sub", get(sub_export))
-        .route("/sub/", get(sub_export))
-        .route("/api/speedtest", get(speedtest))
-        .route("/api/proxy-yaml", get(proxy_yaml))
-        .route("/api/proxy-test", post(proxy_test))
-        .route("/api/geo-detect", post(geo_detect))
-        .route("/api/unlock-detect", post(unlock_detect))
-        .route("/api/nodes/cleanup", post(cleanup_bad))
-        .route("/api/nodes/top", get(nodes_top))
-        .route("/api/gist/upload", post(gist_upload))
-        // 静态资源：磁盘优先（开发热更新）→ 内嵌兜底（发行版自包含），
-        // 响应统一带 `no-cache`，避免 webview 缓存旧 app.js/style.css。
-        .fallback(static_handler)
-        // Axum 的 layer 只覆盖注册时已存在的路由，因此鉴权与请求体限制必须
-        // 放在全部路由之后，否则敏感 API 会完全没有中间件保护。
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
-        .layer(middleware::from_fn_with_state(admin_token, admin_auth))
-        .with_state(state.clone());
+    let app = build_router(state.clone(), admin_token);
+
+    // 取出监听地址（state 已通过上面的 clone 移入 Router，这里读取原 state 副本）。
 
     // 取出监听地址（state 已通过上面的 clone 移入 Router，这里读取原 state 副本）。
     let bind_addr_str = state.bind_addr.lock_ok().clone();
@@ -1627,6 +1588,52 @@ pub async fn run_server() -> bool {
     .await
     .unwrap();
     true
+}
+
+/// 路由与中间件集中在这里，生产启动和 HTTP 层测试共用同一份注册顺序。
+fn build_router(state: AppState, admin_token: Option<String>) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/subscriptions", get(list_subscriptions))
+        .route("/api/subscriptions", post(add_subscriptions))
+        .route("/api/subscriptions/:id", delete(delete_subscription))
+        .route("/api/subscriptions/:id", patch(rename_subscription))
+        .route("/api/subscriptions/:id/refresh", post(refresh_subscription))
+        .route(
+            "/api/subscriptions/:id/speedtest",
+            get(speedtest_subscription),
+        )
+        .route("/api/subscriptions/export", get(export_subscriptions))
+        .route("/api/subscriptions/import", post(import_subscriptions))
+        .route("/api/subscriptions/prune", post(prune_subscriptions))
+        .route("/api/import", post(import_raw))
+        .route("/api/proxies", get(list_proxies))
+        .route("/api/proxies/delete", post(delete_proxy))
+        .route("/api/dashboard", get(dashboard))
+        .route("/api/trends", get(trends))
+        .route("/api/settings", get(get_settings))
+        .route("/api/settings", post(set_settings))
+        .route("/api/settings/export", get(export_settings))
+        .route("/api/settings/import", post(import_settings))
+        .route("/api/export", post(merge_export))
+        .route("/sub", get(sub_export))
+        .route("/sub/", get(sub_export))
+        .route("/api/speedtest", get(speedtest))
+        .route("/api/proxy-yaml", get(proxy_yaml))
+        .route("/api/proxy-test", post(proxy_test))
+        .route("/api/geo-detect", post(geo_detect))
+        .route("/api/unlock-detect", post(unlock_detect))
+        .route("/api/nodes/cleanup", post(cleanup_bad))
+        .route("/api/nodes/top", get(nodes_top))
+        .route("/api/gist/upload", post(gist_upload))
+        // 静态资源：磁盘优先（开发热更新）→ 内嵌兜底（发行版自包含），
+        // 响应统一带 `no-cache`，避免 webview 缓存旧 app.js/style.css。
+        .fallback(static_handler)
+        // Axum 的 layer 只覆盖注册时已存在的路由，因此鉴权与请求体限制必须
+        // 放在全部路由之后，否则敏感 API 会完全没有中间件保护。
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(admin_token, admin_auth))
+        .with_state(state)
 }
 
 /// Minimal in-memory `AppState` for unit tests across the crate.

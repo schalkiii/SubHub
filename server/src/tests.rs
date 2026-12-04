@@ -739,3 +739,190 @@ fn sub_export_item_round_trips_health_metadata() {
     let back = serde_json::to_value(&item).unwrap();
     assert_eq!(back["download"], 2);
 }
+
+fn test_app() -> axum::Router {
+    super::build_router(super::test_state(), None)
+}
+
+fn local_request(method: axum::http::Method, path: &str) -> axum::http::Request<axum::body::Body> {
+    use axum::extract::ConnectInfo;
+    use axum::http::{header, Request};
+    use std::net::SocketAddr;
+
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4000))))
+        .header(header::HOST, "127.0.0.1:3005")
+        .header("x-subhub-request", "1")
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn read_only_api_routes_are_wired_and_return_ok() {
+    use axum::http::{Method, StatusCode};
+    use tower::util::ServiceExt;
+
+    let paths = [
+        "/api/health",
+        "/api/subscriptions",
+        "/api/proxies",
+        "/api/dashboard",
+        "/api/trends",
+        "/api/settings",
+        "/api/settings/export",
+        "/api/subscriptions/export",
+        "/api/nodes/top",
+        "/api/proxy-yaml?fp=none",
+        "/sub",
+    ];
+
+    for path in paths {
+        let response = test_app()
+            .oneshot(local_request(Method::GET, path))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "GET {path} 应返回 200，实际 {}",
+            response.status()
+        );
+    }
+}
+
+fn local_json_request(
+    method: axum::http::Method,
+    path: &str,
+    body: serde_json::Value,
+) -> axum::http::Request<axum::body::Body> {
+    use axum::extract::ConnectInfo;
+    use axum::http::{header, Request};
+    use std::net::SocketAddr;
+
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4000))))
+        .header(header::HOST, "127.0.0.1:3005")
+        .header("x-subhub-request", "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn settings_post_updates_fields_and_rejects_bad_bind_addr() {
+    use axum::http::{Method, StatusCode};
+    use tower::util::ServiceExt;
+
+    let state = super::test_state();
+    let app = super::build_router(state.clone(), None);
+
+    let ok = app
+        .clone()
+        .oneshot(local_json_request(
+            Method::POST,
+            "/api/settings",
+            serde_json::json!({ "top_n": 3, "auto_refresh_sec": 0 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(*state.top_n.lock_ok(), 3);
+
+    // 非 IP 字面量的监听地址必须拒绝，不能悄悄放大监听范围。
+    let bad = app
+        .oneshot(local_json_request(
+            Method::POST,
+            "/api/settings",
+            serde_json::json!({ "bind_addr": "localhost" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(*state.bind_addr.lock_ok(), "127.0.0.1");
+}
+
+#[tokio::test]
+async fn mutation_endpoints_reject_unknown_or_invalid_input() {
+    use axum::http::{Method, StatusCode};
+    use tower::util::ServiceExt;
+
+    let cases = [
+        (
+            Method::DELETE,
+            "/api/subscriptions/nope",
+            serde_json::json!({}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::PATCH,
+            "/api/subscriptions/nope",
+            serde_json::json!({ "name": "x" }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::PATCH,
+            "/api/subscriptions/nope",
+            serde_json::json!({ "name": "   " }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Method::POST,
+            "/api/proxies/delete",
+            serde_json::json!({ "sub_id": "s", "fingerprint": "missing" }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::POST,
+            "/api/import",
+            serde_json::json!({ "content": "" }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+
+    for (method, path, body, expected) in cases {
+        let response = test_app()
+            .oneshot(local_json_request(method.clone(), path, body))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "{method} {path} 应返回 {expected}，实际 {}",
+            response.status()
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_batch_import_and_prune_are_noops() {
+    use axum::http::{Method, StatusCode};
+    use tower::util::ServiceExt;
+
+    for (path, body) in [
+        ("/api/subscriptions", serde_json::json!({ "urls": [] })),
+        (
+            "/api/subscriptions/import",
+            serde_json::json!({ "subscriptions": [] }),
+        ),
+    ] {
+        let response = test_app()
+            .oneshot(local_json_request(Method::POST, path, body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "POST {path}");
+    }
+
+    let pruned = test_app()
+        .oneshot(local_json_request(
+            Method::POST,
+            "/api/subscriptions/prune",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pruned.status(), StatusCode::OK);
+}
