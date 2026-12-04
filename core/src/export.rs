@@ -379,28 +379,27 @@ fn insert_transport_opts(m: &mut Mapping, p: &Proxy) {
         if has_path || has_host {
             let mut ws = Mapping::new();
             insert_opt(&mut ws, "path", &p.path);
-            if has_host {
+            if let Some(host) = p.host.as_deref().filter(|s| !s.is_empty()) {
                 let mut headers = Mapping::new();
-                headers.insert(Value::from("Host"), Value::from(p.host.clone().unwrap()));
+                headers.insert(Value::from("Host"), Value::from(host));
                 ws.insert(Value::from("headers"), Value::Mapping(headers));
             }
             m.insert(Value::from("ws-opts"), Value::Mapping(ws));
         }
     } else if net == "grpc" && has_svc {
-        let mut grpc = Mapping::new();
-        grpc.insert(
-            Value::from("grpc-service-name"),
-            Value::from(p.service_name.clone().unwrap()),
-        );
-        m.insert(Value::from("grpc-opts"), Value::Mapping(grpc));
+        if let Some(service_name) = p.service_name.as_deref().filter(|s| !s.is_empty()) {
+            let mut grpc = Mapping::new();
+            grpc.insert(Value::from("grpc-service-name"), Value::from(service_name));
+            m.insert(Value::from("grpc-opts"), Value::Mapping(grpc));
+        }
     } else if (net == "h2" || net == "http") && (has_path || has_host) {
         // mihomo 的 HTTP/2 传输：`h2-opts.host` 是列表，`path` 是字符串。
         let mut h2 = Mapping::new();
         insert_opt(&mut h2, "path", &p.path);
-        if has_host {
+        if let Some(host) = p.host.as_deref().filter(|s| !s.is_empty()) {
             h2.insert(
                 Value::from("host"),
-                Value::Sequence(vec![Value::from(p.host.clone().unwrap())]),
+                Value::Sequence(vec![Value::from(host)]),
             );
         }
         m.insert(Value::from("h2-opts"), Value::Mapping(h2));
@@ -1771,6 +1770,9 @@ mod tests {
         let clash = super::to_clash_meta(std::slice::from_ref(&p));
         assert!(!clash.contains("obfs-min-packet-size"), "{clash}");
         assert!(!clash.contains("obfs-max-packet-size"), "{clash}");
+        let sb = super::to_singbox_json(std::slice::from_ref(&p));
+        assert!(!sb.contains("min_packet_size"), "{sb}");
+        assert!(!sb.contains("max_packet_size"), "{sb}");
     }
 
     #[test]
