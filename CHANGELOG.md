@@ -92,9 +92,9 @@
 
 - 当前 HEAD：`cargo test --workspace --locked` 共 250 通过（180 core +
   70 server，1 个真实引擎用例 ignored）；clippy 零警告，fmt 干净。
-- 覆盖率：core 92.78%（6089/6563），core + server 74.88%（8533/11396），
-  server 50.57%（2444/4833）；两道下限分别为 90% 和 70%，CI 运行
-  `47254731807` 全部 9 个 job 通过。
+- 覆盖率：core 92.79%（6090/6563），core + server 74.89%（8535/11397），
+  server 50.58%（2445/4834）；两道下限分别为 90% 和 70%，CI 运行
+  `47256583925` 全部 9 个 job 通过。
 - 真实 `/sub?format=clash-meta`：61020 字节，C0/DEL 控制字节 0，
   mihomo `-t` 成功；含 Hysteria2 端口跳跃、TUIC 高级字段和 Gecko
   包大小的合成配置也通过 `-t`。
