@@ -233,7 +233,7 @@ P22–P31（解析保真、引擎健壮性、数据一致性、隐私脱敏、�
 >   管理 API 返回 503。公开 `/sub` 和 `/api/health` 始终匿名。
 >
 > 所有 `/api/*` 管理请求（健康检查除外）还必须带 `X-SubHub-Request: 1`，
-> 且 Host 只能是 IP 字面量或 `localhost`；带 Origin 时必须同源，跨站
+> 且 Host 只能是 IP 字面量或 `localhost`；带 Origin 时必须同源（主机和端口都一致），跨站
 > `Sec-Fetch-Site` 会被拒绝，以防 DNS 重绑定和 CSRF。
 >
 > **安全边界**：管理 API 与公开 `/sub` 共用监听地址。需要局域网管理时同时设置
@@ -834,7 +834,7 @@ Hetzner 分片（当前版本默认关闭带宽探测）—— 这些探测目�
 - 本地覆盖率：`cargo llvm-cov --locked -p subhub-core -p subhub-server --lcov
 --output-path lcov.info && python scripts/coverage_gate.py lcov.info`（需要
   `cargo-llvm-cov` 与 `llvm-tools-preview`；Windows GNU 工具链无法产出覆盖率，
-  用 Linux 或 CI 跑）。
+  用 Linux 或 CI 跑）；门禁脚本单测：`python -m unittest discover -s scripts/tests`。
 - 协议字段参考与映射：[`docs/protocol-reference-index.md`](docs/protocol-reference-index.md)。
 - 端到端脚本：`docs/test_subhub.py`。为避免误删真实订阅，脚本默认拒绝运行；
   必须显式设置 `SUBHUB_TEST_ALLOW=1`、本机隔离地址 `SUBHUB_TEST_BASE`，并只在

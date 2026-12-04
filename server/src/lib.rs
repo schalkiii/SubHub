@@ -158,9 +158,9 @@ async fn admin_auth(
     let Some(host_header) = host_header else {
         return (StatusCode::FORBIDDEN, "拒绝缺少 Host 的管理请求").into_response();
     };
-    let Some(_host) = authority_host(host_header).filter(|host| safe_api_host(host)) else {
+    if !authority_host(host_header).is_some_and(|host| safe_api_host(&host)) {
         return (StatusCode::FORBIDDEN, "拒绝非本机 Host 的管理请求").into_response();
-    };
+    }
     if request
         .headers()
         .get("x-subhub-request")

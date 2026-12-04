@@ -62,9 +62,10 @@
   `concurrency` 不超过 64；引擎进程有全局上限、端口租约和取消传播；
   sing-box 使用原生 JSON 配置；HTTP 实测延迟优先于 TCP。
 - **管理与访问边界**：除健康检查外的 `/api/*` 要求
-  `X-SubHub-Request: 1`、IP/localhost Host 和同源 Origin；远端管理需
-  `SUBHUB_ADMIN_TOKEN`；`bind_addr` 只接受 IP 字面量，解析失败回退
-  `127.0.0.1`；`proxy-test` 只允许公网 http/https。
+  `X-SubHub-Request: 1`、IP/localhost Host 和同源 Origin；同源校验现在
+  比较完整 authority（主机 + 端口），同主机不同端口的 Origin 会被拒绝；
+  远端管理需 `SUBHUB_ADMIN_TOKEN`；`bind_addr` 只接受 IP 字面量，解析失败
+  回退 `127.0.0.1`；`proxy-test` 只允许公网 http/https。
 - **输入与桌面端**：订阅名拒绝空名、控制字符和超长值；`engine_bin`
   拒绝 UNC / 目录 / 非 exe；tauri-build 2.6.3 的 Windows GNU 目录回溯
   问题已绕过，`cargo check -p subhub-app` 可用。
@@ -80,15 +81,20 @@
 - CI 覆盖 core/server、前端语法、Python flake8、隔离 E2E、Playwright
   WebUI smoke、Tauri app 检查和 Gitleaks 全历史扫描；新增覆盖率 job，
   低于 core 90% 或合计 70% 直接失败。
+- `scripts/tests/test_coverage_gate.py` 覆盖门禁脚本本身：只有 core 记录
+  或只有 server 记录都必须拒绝，无关文件不得计入合计。
+- HTTP 层新增同主机不同端口 Origin、粘贴导入、重命名、删除和重复删除的
+  回归测试。
 - E2E 三重隔离：`SUBHUB_TEST_ALLOW=1`、本机 `SUBHUB_TEST_BASE`、服务端
   `SUBHUB_TEST_MODE=1` 空库。
 
 ### Verification
 
-- 当前 HEAD：`cargo test --workspace --locked` 共 247 通过（179 core +
-  68 server，1 个真实引擎用例 ignored）；clippy 零警告，fmt 干净。
-- 覆盖率：core 92.64%（6070/6552），core + server 74.30%（8457/11382）；
-  两道下限分别为 90% 和 70%，CI 运行 `47249162525` 全部 job 通过。
+- 当前 HEAD：`cargo test --workspace --locked` 共 250 通过（180 core +
+  70 server，1 个真实引擎用例 ignored）；clippy 零警告，fmt 干净。
+- 覆盖率：core 92.78%（6089/6563），core + server 74.88%（8533/11396），
+  server 50.57%（2444/4833）；两道下限分别为 90% 和 70%，CI 运行
+  `47254731807` 全部 9 个 job 通过。
 - 真实 `/sub?format=clash-meta`：61020 字节，C0/DEL 控制字节 0，
   mihomo `-t` 成功；含 Hysteria2 端口跳跃、TUIC 高级字段和 Gecko
   包大小的合成配置也通过 `-t`。
@@ -102,7 +108,9 @@
 - `README.md` 状态更新到 P0–P32；`AGENTS.md` 增加 Hysteria2 端口跳跃、
   TUIC 心跳单位、Gecko 包大小和覆盖率门禁硬规则；
   `docs/protocol-reference-index.md` 补 P29/P30/P31 字段映射与测试索引；
-  `docs/competitive-analysis-and-plan.md` 明确标为历史快照。
+  `docs/competitive-analysis-and-plan.md` 明确标为历史快照；
+  `docs/AUDIT-REPORT-2026-12-04-R10.md` 记录同源校验、覆盖率门禁和写入
+  测试的复审结论。
 
 ## [P28] 第七轮复核增强（解析保真 / 引擎健壮性 / 处理器一致性）
 

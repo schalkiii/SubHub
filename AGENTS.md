@@ -45,11 +45,12 @@ Tauri v2 桌面壳。
 - **CI 是发布硬门禁**：`.github/workflows/ci.yml` 覆盖 core/server、前端语法、
   Python flake8、隔离 E2E、Playwright WebUI smoke、Tauri app 检查和 Gitleaks
   全历史扫描；`coverage` job 用 `cargo-llvm-cov` 检查 core 行覆盖率 ≥90%、core +
-  server 合计 ≥70%，并把 `lcov.info` 作为 `coverage-lcov` 产物上传。改 CI 必须保持
-  这些门禁。
+  server 合计 ≥70%，并把 `lcov.info` 作为 `coverage-lcov` 产物上传。门禁脚本
+  要求 core 与 server 的记录都存在，缺任一侧直接失败；改 CI 必须保持这些门禁。
 - **管理 API 防重绑定/CSRF**：除健康检查外的 `/api/*` 要求
-  `X-SubHub-Request: 1`、IP 字面量/localhost Host、同源 Origin；Axum 中间件
-  必须注册在全部路由之后，并由 `into_make_service_with_connect_info` 提供来源 IP。
+  `X-SubHub-Request: 1`、IP 字面量/localhost Host、同源 Origin（主机 + 端口）；
+  Axum 中间件必须注册在全部路由之后，并由
+  `into_make_service_with_connect_info` 提供来源 IP。
 - **写库失败不能报成功**：用户写接口传播 500，SSE 不发 `Done`，后台只记录错误；
   多字段设置先在 SQLite 事务中全部提交，再更新内存。
 - **测速 / 检测入口参数必须钳制**：所有入口的 `timeout_ms` 走
