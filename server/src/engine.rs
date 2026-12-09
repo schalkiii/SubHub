@@ -1347,23 +1347,26 @@ pub fn cleanup_stale_engine_processes() {
     // CommandLine contains "subhub-engine", then force-stop each. Using
     // CommandLine (not just process name) avoids killing the user's own
     // Clash Verge / standalone mihomo that happens to share the binary.
-    let ps = "Get-CimInstance Win32_Process -Filter \"Name like '%mihomo%' or Name like '%clash%' or Name like '%sing-box%'\" | Where-Object { $_.CommandLine -like '*subhub-engine*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }";
+    let server_pid = std::process::id();
+    let ps = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name like '%mihomo%' or Name like '%clash%' or Name like '%sing-box%'\" | Where-Object {{ $_.CommandLine -like '*subhub-engine*' -and $_.ParentProcessId -ne {server_pid} }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+    );
     let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
     // Also sweep stale temp dirs (orphaned config dirs from crashed runs).
+    // Only remove dirs older than 30 minutes: a speedtest engine started while
+    // this background sweep runs must keep its freshly-created config dir.
     let prefix = "subhub-engine";
     if let Some(tmp) = std::env::temp_dir().to_str() {
+        let sweep = format!(
+            "Get-ChildItem -Path '{}' -Directory -Filter '{}*' -ErrorAction SilentlyContinue | Where-Object {{ $_.LastWriteTime -lt (Get-Date).AddMinutes(-30) }} | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue",
+            tmp, prefix
+        );
         let _ = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile", "-NonInteractive", "-Command",
-                &format!(
-                    "Get-ChildItem -Path '{}' -Directory -Filter '{}*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue",
-                    tmp, prefix
-                ),
-            ])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &sweep])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();

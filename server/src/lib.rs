@@ -1249,7 +1249,17 @@ pub async fn run_server() -> bool {
     }
     // Reap orphaned engines only after this process owns the instance lock;
     // a second instance must never kill the first instance's active probes.
-    crate::engine::cleanup_stale_engine_processes();
+    // Run it off the startup path: the sweep shells out to PowerShell twice
+    // (CIM process query + temp-dir removal), which can take tens of seconds
+    // on a cold machine. Listening must not wait for it, and the instance
+    // lock is already held, so no other instance can race the sweep.
+    std::thread::Builder::new()
+        .name("engine-cleanup".to_string())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            crate::engine::cleanup_stale_engine_processes();
+        })
+        .ok();
     let admin_token = std::env::var("SUBHUB_ADMIN_TOKEN")
         .ok()
         .map(|token| token.trim().to_string())
