@@ -1,7 +1,9 @@
 //! 维护类 handler：清理无效 / 连续失败的节点、淘汰长期无可用节点的订阅、
 //! Top-N 聚合导出，以及订阅内容的构建（过滤 / 排序 / 重命名 / 格式化）。
 use crate::*;
-use crate::{flatten_dedup, now_ms, persist_all, resolve_top_n, transform_from_sub_query, LockExt};
+use crate::{
+    flatten_dedup_export, now_ms, persist_all, resolve_top_n, transform_from_sub_query, LockExt,
+};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderValue, StatusCode},
@@ -178,7 +180,7 @@ pub(crate) async fn merge_export(
 
     let fmt = req.format.unwrap_or_else(|| "clash-meta".to_string());
 
-    let base = flatten_dedup(&guard, req.sub_ids.as_deref());
+    let base = flatten_dedup_export(&guard, req.sub_ids.as_deref());
 
     let transformed = match &req.transform {
         Some(t) => apply_transform(&base, t).map_err(|e| (StatusCode::BAD_REQUEST, e))?,
@@ -213,7 +215,7 @@ pub(crate) async fn merge_export(
 
         // report the count actually exported (invalid nodes are dropped)
 
-        "count": subhub_core::export_filter(&transformed).len(),
+        "count": transformed.iter().filter(|p| p.is_usable()).count(),
 
         "content": content
 
@@ -251,17 +253,7 @@ pub(crate) fn build_sub_content(
             .collect()
     });
 
-    let base = {
-        let guard = state.store.lock_ok();
-        flatten_dedup(&guard, only.as_deref())
-    };
-
     let t = transform_from_sub_query(q);
-
-    let transformed = match &t {
-        Some(t) => apply_transform(&base, t).map_err(|e| (StatusCode::BAD_REQUEST, e))?,
-        None => base,
-    };
 
     // Top-N trim on the standing subscription URL. A `top_n` in the URL
     // (if present and positive) overrides the global `top_n` setting; this is
@@ -270,14 +262,36 @@ pub(crate) fn build_sub_content(
     let url_top = q.top_n.as_ref().and_then(|s| s.trim().parse::<u64>().ok());
     let global_top = *state.top_n.lock_ok();
     let top_n = resolve_top_n(url_top, global_top);
+
+    let fmt = q.format.clone().unwrap_or_else(|| "clash-meta".to_string());
+
+    // 订阅客户端经常反复拉同一个 URL。数据没变、查询参数也没变时直接复用
+    // 上一次的文本，省掉整库去重、地区修正和 YAML 序列化。
+    let version = state
+        .data_version
+        .load(std::sync::atomic::Ordering::Acquire);
+    if let Some(cached) = state.sub_cache.lock_ok().as_ref() {
+        if cached.version == version && cached.query == *q && cached.top_n == top_n {
+            return Ok((cached.content.clone(), cached.content_type));
+        }
+    }
+
+    let base = {
+        let guard = state.store.lock_ok();
+        flatten_dedup_export(&guard, only.as_deref())
+    };
+
+    let transformed = match &t {
+        Some(t) => apply_transform(&base, t).map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        None => base,
+    };
+
     let mut transformed = if let Some(n) = top_n {
         // 同上：Top-N 名额只分配给可导出且未判死的节点。
         subhub_core::top_n_by_score(&transformed, usize::try_from(n).unwrap_or(usize::MAX))
     } else {
         transformed
     };
-
-    let fmt = q.format.clone().unwrap_or_else(|| "clash-meta".to_string());
 
     // 导出前地区名修正：名字未识别地区（region==OTHER）但实测出口地区已知的节点，
     // 把出口国家码前置到名字，避免 Clash Verge 按名字匹配时把它们归为「其他」。
@@ -292,6 +306,14 @@ pub(crate) fn build_sub_content(
         "v2ray" | "sing-box" | "singbox" => "application/json; charset=utf-8",
         _ => "text/plain; charset=utf-8",
     };
+
+    *state.sub_cache.lock_ok() = Some(SubCacheEntry {
+        version,
+        query: q.clone(),
+        top_n,
+        content: content.clone(),
+        content_type: ct,
+    });
 
     Ok((content, ct))
 }

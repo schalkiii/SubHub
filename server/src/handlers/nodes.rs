@@ -7,6 +7,8 @@ use crate::{
 };
 use axum::{
     extract::{Query, State},
+    http::header,
+    response::{IntoResponse, Response},
     Json,
 };
 use std::collections::HashMap;
@@ -158,11 +160,16 @@ pub(crate) fn page_bounds(total: usize, page: usize, page_size: usize) -> (usize
     (start.min(total), end)
 }
 
+/// 已经序列化好的 JSON 直接作为响应体，避免缓存命中时再 clone 一遍 Value 树。
+fn json_bytes(body: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
 pub(crate) async fn list_proxies(
     State(state): State<AppState>,
 
     Query(q): Query<ListQuery>,
-) -> Json<ProxiesResp> {
+) -> Response {
     // 关键字的小写形态只算一次：旧写法在每个节点上重新 `to_lowercase` 一遍
     // 用户输入的关键词（几千节点即几千次多余分配）。
     let needle = q.q.as_ref().map(|s| {
@@ -174,15 +181,36 @@ pub(crate) async fn list_proxies(
     // 序列化成 `serde_json::Value`（约 50 个键）再排序，最后只取一页 50 条，
     // 其余全部丢弃；而且排序键要靠 `map.get("score")` 这类字符串查表反复解引用。
     // 更要命的是整段过程持有 store 锁，前端轮询期间测速回写会被堵住。
+    //
+    // WebUI 轮询同一页时（数据版本没变、查询参数没变）直接复用上次结果，
+    // 省掉整库扫描、地区计算和排序。
+    let version = state
+        .data_version
+        .load(std::sync::atomic::Ordering::Acquire);
+    if let Some(cached) = state.list_cache.lock_ok().as_ref() {
+        if cached.version == version && cached.query == q {
+            return json_bytes(cached.body.clone());
+        }
+    }
+
     struct Row<'a> {
         sub_id: &'a str,
         sub_name: &'a str,
         p: &'a Proxy,
         /// `effective_region()`：实测出口优先，回退名字推断。筛选、关键词搜索与
-        /// 输出列共用同一份，每个节点只算一次。
-        region: String,
-        score: f64,
+        /// 输出列共用同一份，每个节点只算一次。命中静态地区码时借用，不分配。
+        ///
+        /// 只有按地区筛选或关键词搜索时才需要给全部节点算地区；默认按名字
+        /// 排序时只有当前页几十行会展示地区，先留空、输出前再补算。
+        region: Option<std::borrow::Cow<'a, str>>,
+        /// 评分只在需要时算：默认按名字排序时，6513 个节点的评分全算一遍，
+        /// 最后却只输出第一页 50 条；按 score 排序才需要全量评分。
+        score: Option<f64>,
     }
+
+    // 地区筛选和关键词搜索都要拿每个节点比一遍；其余排序键（名字、延迟、
+    // 带宽、评分）完全不碰地区。
+    let need_all_regions = q.region.is_some() || needle.is_some();
 
     let guard = state.store.lock_ok();
 
@@ -196,12 +224,13 @@ pub(crate) async fn list_proxies(
                 }
             }
 
-            let region = p.effective_region();
+            let region = need_all_regions.then(|| p.effective_region_code());
 
             if let Some(r) = &q.region {
                 // 与节点列表「地区」列一致：优先实测出口地区，回退名字猜测
-                if !region.eq_ignore_ascii_case(r) {
-                    continue;
+                match region.as_deref() {
+                    Some(region) if region.eq_ignore_ascii_case(r) => {}
+                    _ => continue,
                 }
             }
 
@@ -210,7 +239,9 @@ pub(crate) async fn list_proxies(
                 // name, server/host, region, and type. Case-insensitive.
                 let matched = p.name.to_lowercase().contains(s)
                     || p.server.to_lowercase().contains(s)
-                    || region.to_lowercase().contains(s)
+                    || region
+                        .as_ref()
+                        .is_some_and(|r| r.to_lowercase().contains(s))
                     || p.type_.as_str().contains(s);
 
                 if !matched {
@@ -222,7 +253,7 @@ pub(crate) async fn list_proxies(
                 sub_id: &sub.id,
                 sub_name: &sub.name,
                 p,
-                score: score_proxy(p),
+                score: None,
                 region,
             });
         }
@@ -238,6 +269,11 @@ pub(crate) async fn list_proxies(
     // "latency ↓" never lifts an untested node above a measured one.
     let sort_key = q.sort.clone().unwrap_or_else(|| "name".to_string());
     let sort_desc = parse_desc(&q.desc);
+    if sort_key == "score" {
+        for row in &mut rows {
+            row.score = Some(score_proxy(row.p));
+        }
+    }
     rows.sort_by(|a, b| {
         let ad = a.p.available == Some(false);
         let bd = b.p.available == Some(false);
@@ -249,9 +285,7 @@ pub(crate) async fn list_proxies(
             };
         }
         match sort_key.as_str() {
-            "score" => {
-                subhub_core::ops::cmp_opt_f64_missing_last(Some(a.score), Some(b.score), sort_desc)
-            }
+            "score" => subhub_core::ops::cmp_opt_f64_missing_last(a.score, b.score, sort_desc),
             "speed" => subhub_core::ops::cmp_opt_f64_missing_last(
                 a.p.download_speed_bps,
                 b.p.download_speed_bps,
@@ -295,13 +329,24 @@ pub(crate) async fn list_proxies(
     let mut items: Vec<serde_json::Value> = Vec::new();
     if start < total {
         for r in &rows[start..end] {
+            let score = r.score.unwrap_or_else(|| score_proxy(r.p));
+            // 默认排序时前面没算地区；这里只补当前页，避免整库白算。
+            let region = match r.region.as_ref() {
+                Some(region) => region.clone(),
+                None => r.p.effective_region_code(),
+            };
             items.push(proxy_json_item(
-                r.p, r.sub_id, r.sub_name, &r.region, r.score, true,
+                r.p,
+                r.sub_id,
+                r.sub_name,
+                region.as_ref(),
+                score,
+                true,
             ));
         }
     }
 
-    Json(ProxiesResp {
+    let resp = ProxiesResp {
         total,
 
         page,
@@ -309,7 +354,29 @@ pub(crate) async fn list_proxies(
         page_size,
 
         items,
-    })
+    };
+
+    // 页面数据已经物化完，先放掉 store 锁，别让缓存写入阻塞测速回写。
+    drop(guard);
+
+    let body = match serde_json::to_vec(&resp) {
+        Ok(body) => body,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("节点列表序列化失败: {error}"),
+            )
+                .into_response();
+        }
+    };
+
+    *state.list_cache.lock_ok() = Some(ListCacheEntry {
+        version,
+        query: q.clone(),
+        body: body.clone(),
+    });
+
+    json_bytes(body)
 }
 
 /// Aggregated dashboard numbers for one snapshot of nodes.
@@ -351,10 +418,21 @@ pub(crate) fn dashboard_stats(all: &[&Proxy]) -> DashboardStats {
     let mut bw_n = 0u64;
 
     for p in all {
-        *s.by_type.entry(p.type_.as_str().to_string()).or_insert(0) += 1;
+        // HashMap<String, _> 可以按 &str 查找；只有首次遇到新键时才分配。
+        let ty = p.type_.as_str();
+        if let Some(n) = s.by_type.get_mut(ty) {
+            *n += 1;
+        } else {
+            s.by_type.insert(ty.to_string(), 1);
+        }
 
         // 与节点列表「地区」列保持一致：优先实测出口地区，回退名字猜测
-        *s.by_region.entry(p.effective_region()).or_insert(0) += 1;
+        let region = p.effective_region_code();
+        if let Some(n) = s.by_region.get_mut(region.as_ref()) {
+            *n += 1;
+        } else {
+            s.by_region.insert(region.into_owned(), 1);
+        }
 
         match p.available {
             Some(true) => s.available += 1,
@@ -412,7 +490,54 @@ pub(crate) fn dashboard_stats(all: &[&Proxy]) -> DashboardStats {
     s
 }
 
+pub(crate) fn record_trend(state: &AppState, resp: &DashboardResp) {
+    let now = now_ms();
+
+    let mut h = state.history.lock_ok();
+
+    let recent = h.back().is_some_and(|p| now.saturating_sub(p.t) < 60_000);
+
+    if !recent {
+        h.push_back(TrendPoint {
+            t: now,
+
+            total: resp.total,
+
+            available: resp.available,
+
+            unavailable: resp.unavailable,
+
+            untested: resp.untested,
+
+            avg_latency_ms: resp.avg_latency_ms,
+
+            best_latency_ms: resp.best_latency_ms,
+        });
+
+        while h.len() > 240 {
+            h.pop_front();
+        }
+    }
+}
+
 pub(crate) async fn dashboard(State(state): State<AppState>) -> Json<DashboardResp> {
+    let version = state
+        .data_version
+        .load(std::sync::atomic::Ordering::Acquire);
+
+    // 仪表盘是 WebUI 轮询最频繁的接口。数据版本没变时直接复用上次汇总，
+    // 避免对几千个节点重复去重、算地区分布和健康统计。
+    let cached = state
+        .dashboard_cache
+        .lock_ok()
+        .as_ref()
+        .filter(|(cached_version, _)| *cached_version == version)
+        .map(|(_, resp)| resp.clone());
+    if let Some(resp) = cached {
+        record_trend(&state, &resp);
+        return Json(resp);
+    }
+
     let guard = state.store.lock_ok();
 
     // 只读汇总走借用版，避免每次轮询深拷贝整库节点。
@@ -451,39 +576,15 @@ pub(crate) async fn dashboard(State(state): State<AppState>) -> Json<DashboardRe
         per_sub,
     };
 
+    // 汇总结果已经拿到，先放掉 store 锁，别再让趋势记录阻塞测速回写。
+    drop(guard);
+
     // record a rolling trend point — but throttle to at most once per 60s so
     // high-frequency dashboard polling doesn't pollute the trend timeline.
     // (Trend sampling is an event, not a per-render side effect.)
+    record_trend(&state, &resp);
 
-    {
-        let now = now_ms();
-
-        let mut h = state.history.lock_ok();
-
-        let recent = h.back().is_some_and(|p| now.saturating_sub(p.t) < 60_000);
-
-        if !recent {
-            h.push_back(TrendPoint {
-                t: now,
-
-                total: resp.total,
-
-                available: resp.available,
-
-                unavailable: resp.unavailable,
-
-                untested: resp.untested,
-
-                avg_latency_ms: resp.avg_latency_ms,
-
-                best_latency_ms: resp.best_latency_ms,
-            });
-
-            while h.len() > 240 {
-                h.pop_front();
-            }
-        }
-    }
+    *state.dashboard_cache.lock_ok() = Some((version, resp.clone()));
 
     Json(resp)
 }
@@ -497,8 +598,18 @@ pub(crate) async fn trends(State(state): State<AppState>) -> Json<Vec<TrendPoint
 
 #[cfg(test)]
 mod tests {
-    use super::{dashboard_stats, page_bounds};
-    use subhub_core::ProxyType;
+    use super::{dashboard_stats, list_proxies, page_bounds};
+    use crate::api::ListQuery;
+    use crate::{test_state, LockExt};
+    use axum::extract::{Query, State};
+    use subhub_core::{ProxyType, Subscription};
+
+    async fn response_json(resp: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
 
     fn node(name: &str, server: &str) -> subhub_core::Proxy {
         let mut p = subhub_core::Proxy::new(name.into(), ProxyType::Ss, server.into(), 8388);
@@ -549,5 +660,83 @@ mod tests {
         assert_eq!(stats.best_http_latency_ms, Some(200));
         assert_eq!(stats.best_bandwidth_bps, Some(5.0));
         assert_eq!(stats.avg_bandwidth_bps, Some(5.0));
+    }
+
+    #[tokio::test]
+    async fn list_proxies_returns_scores_for_name_sort_and_score_sort() {
+        let state = test_state();
+        let mut fast = node("z-fast", "1.1.1.1");
+        fast.available = Some(true);
+        fast.latency_ms = Some(10);
+        let mut slow = node("a-slow", "2.2.2.2");
+        slow.available = Some(true);
+        slow.latency_ms = Some(1000);
+        let expected_fast = subhub_core::score_proxy(&fast);
+        let expected_slow = subhub_core::score_proxy(&slow);
+        {
+            let mut store = state.store.lock_ok();
+            store[0] = Subscription::new("s".into(), "pasted".into(), vec![fast, slow]);
+        }
+        let query = |sort: &str, desc: Option<&str>| ListQuery {
+            r#type: None,
+            region: None,
+            q: None,
+            page: Some(1),
+            page_size: Some(50),
+            sort: Some(sort.into()),
+            desc: desc.map(str::to_string),
+        };
+
+        let by_name =
+            response_json(list_proxies(State(state.clone()), Query(query("name", None))).await)
+                .await;
+        assert_eq!(by_name["total"], 2);
+        assert_eq!(by_name["items"][0]["name"], "a-slow");
+        assert_eq!(by_name["items"][0]["score"].as_f64(), Some(expected_slow));
+        assert_eq!(by_name["items"][1]["name"], "z-fast");
+        assert_eq!(by_name["items"][1]["score"].as_f64(), Some(expected_fast));
+
+        let by_score =
+            response_json(list_proxies(State(state), Query(query("score", Some("1")))).await).await;
+        assert_eq!(by_score["items"][0]["name"], "z-fast");
+        assert_eq!(by_score["items"][0]["score"].as_f64(), Some(expected_fast));
+        assert_eq!(by_score["items"][1]["name"], "a-slow");
+        assert_eq!(by_score["items"][1]["score"].as_f64(), Some(expected_slow));
+    }
+
+    #[tokio::test]
+    async fn list_proxies_fills_region_for_page_and_region_filter() {
+        let state = test_state();
+        {
+            let mut store = state.store.lock_ok();
+            store[0] = Subscription::new(
+                "s".into(),
+                "pasted".into(),
+                vec![node("香港-01", "1.1.1.1"), node("美国-01", "2.2.2.2")],
+            );
+        }
+        let query = |region: Option<&str>| ListQuery {
+            r#type: None,
+            region: region.map(str::to_string),
+            q: None,
+            page: Some(1),
+            page_size: Some(50),
+            sort: None,
+            desc: None,
+        };
+
+        // 默认按名字排序：地区留到输出当前页时才补算，但结果必须完整。
+        let all = response_json(list_proxies(State(state.clone()), Query(query(None))).await).await;
+        assert_eq!(all["total"], 2);
+        assert_eq!(all["items"][0]["name"], "美国-01");
+        assert_eq!(all["items"][0]["region"], "US");
+        assert_eq!(all["items"][1]["name"], "香港-01");
+        assert_eq!(all["items"][1]["region"], "HK");
+
+        // 地区筛选仍必须对全部节点生效。
+        let hk = response_json(list_proxies(State(state), Query(query(Some("hk")))).await).await;
+        assert_eq!(hk["total"], 1);
+        assert_eq!(hk["items"][0]["name"], "香港-01");
+        assert_eq!(hk["items"][0]["region"], "HK");
     }
 }

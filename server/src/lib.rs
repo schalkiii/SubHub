@@ -17,6 +17,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use subhub_core::{ops::*, speedtest::SpeedTestResult, Proxy, Subscription, Transform};
@@ -218,10 +219,41 @@ pub fn run_blocking() -> bool {
     rt.block_on(run_server())
 }
 
+/// `/sub` 缓存条目：只缓存最近一个成功请求，键覆盖所有会影响输出的参数。
+pub struct SubCacheEntry {
+    pub(crate) version: u64,
+    pub(crate) query: SubQuery,
+    pub(crate) top_n: Option<u64>,
+    pub(crate) content: String,
+    pub(crate) content_type: &'static str,
+}
+
+/// 节点列表缓存条目：WebUI 会反复拉同一页，命中时省掉整库扫描、排序
+/// 以及 JSON 序列化；`body` 就是最终响应的字节。
+pub struct ListCacheEntry {
+    pub(crate) version: u64,
+    pub(crate) query: ListQuery,
+    pub(crate) body: Vec<u8>,
+}
+
 #[derive(Clone)]
 
 pub struct AppState {
     pub store: Store,
+
+    /// 内存数据的单调版本号：任何写库动作都会 +1。只读接口的缓存用它判断
+    /// 是否可以复用上一次结果；没有版本号时只能靠 TTL，改了数据还会返回旧值。
+    pub data_version: Arc<AtomicU64>,
+
+    /// `/sub` 最近一次成功构建的结果。订阅客户端通常反复拉同一个 URL，
+    /// 命中时直接返回文本，省掉整库去重、地区修正和 YAML 序列化。
+    pub sub_cache: Arc<Mutex<Option<SubCacheEntry>>>,
+
+    /// `/api/dashboard` 最近一次汇总结果，同样按 `data_version` 失效。
+    pub dashboard_cache: Arc<Mutex<Option<(u64, DashboardResp)>>>,
+
+    /// `/api/proxies` 最近一次分页结果，按 `data_version` + 查询参数失效。
+    pub list_cache: Arc<Mutex<Option<ListCacheEntry>>>,
 
     /// rolling history of dashboard snapshots (trend charts)
     pub history: Arc<Mutex<VecDeque<TrendPoint>>>,
@@ -667,6 +699,8 @@ fn persist_results_with_mode(
 /// No-op when persistence is disabled. Safe to call after any mutation so the
 /// user never loses subscriptions / speed-test results on restart.
 fn persist_all(state: &AppState) -> Result<(), String> {
+    // 即使没有配置 DB，任何写操作也都应让只读缓存失效。
+    state.data_version.fetch_add(1, Ordering::Release);
     let Some(db) = &state.db else {
         return Ok(());
     };
@@ -805,7 +839,7 @@ fn sub_to_summary(s: &Subscription) -> SubSummary {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 
 pub struct DashboardResp {
     pub total: usize,
@@ -848,6 +882,20 @@ pub struct DashboardResp {
 fn flatten_dedup(subs: &[Subscription], only: Option<&[String]>) -> Vec<Proxy> {
     flatten_dedup_refs(subs, only)
         .into_iter()
+        .cloned()
+        .collect()
+}
+
+/// 导出专用：先按指纹去重，再只克隆真正能导出的节点（`is_usable`）。
+///
+/// `flatten_dedup` 会把整库几千个节点全部深拷贝，而 `export_str` 随后又会
+/// 用 `export_filter` 丢掉缺字段 / 已判死的节点。实测库里 6513 个原始节点只有
+/// 约 200 个能导出，先克隆再过滤等于白拷贝 6000 多个 `Proxy`（每个十几个
+/// 可选字符串）。导出语义不变，因为最终产物本来就只包含 `is_usable` 的节点。
+pub(crate) fn flatten_dedup_export(subs: &[Subscription], only: Option<&[String]>) -> Vec<Proxy> {
+    flatten_dedup_refs(subs, only)
+        .into_iter()
+        .filter(|p| p.is_usable())
         .cloned()
         .collect()
 }
@@ -1412,6 +1460,11 @@ pub async fn run_server() -> bool {
 
         history: Arc::new(Mutex::new(VecDeque::new())),
 
+        data_version: Arc::new(AtomicU64::new(0)),
+        sub_cache: Arc::new(Mutex::new(None)),
+        dashboard_cache: Arc::new(Mutex::new(None)),
+        list_cache: Arc::new(Mutex::new(None)),
+
         db,
 
         use_proxy: Arc::new(Mutex::new(use_proxy)),
@@ -1663,6 +1716,10 @@ pub(crate) fn test_state() -> AppState {
             vec![],
         )])),
         history: Arc::new(Mutex::new(VecDeque::new())),
+        data_version: Arc::new(AtomicU64::new(0)),
+        sub_cache: Arc::new(Mutex::new(None)),
+        dashboard_cache: Arc::new(Mutex::new(None)),
+        list_cache: Arc::new(Mutex::new(None)),
         db: None,
         use_proxy: Arc::new(Mutex::new(false)),
         auto_refresh_sec: Arc::new(Mutex::new(0)),

@@ -762,6 +762,164 @@ fn clamp_schedule_keeps_zero_and_enforces_minimum() {
     assert_eq!(super::clamp_schedule(3600), 3600);
 }
 
+#[tokio::test]
+async fn dashboard_cache_invalidates_after_writes() {
+    use axum::http::Method;
+    use tower::util::ServiceExt;
+
+    let state = super::test_state();
+    let app = super::build_router(state.clone(), None);
+
+    let first = app
+        .clone()
+        .oneshot(local_request(Method::GET, "/api/dashboard"))
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(first.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(first["total"], 0);
+
+    let mut node = subhub_core::Proxy::new(
+        "dash-cache".into(),
+        subhub_core::ProxyType::Ss,
+        "1.2.3.4".into(),
+        8388,
+    );
+    node.password = Some("pw".into());
+    node.method = Some("aes-256-gcm".into());
+    node.available = Some(true);
+    state.store.lock_ok()[0].proxies.push(node);
+    super::persist_all(&state).unwrap();
+
+    let second = app
+        .oneshot(local_request(Method::GET, "/api/dashboard"))
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(second.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(second["total"], 1, "写操作后仪表盘缓存必须失效");
+}
+
+#[tokio::test]
+async fn list_cache_invalidates_after_writes() {
+    use axum::http::Method;
+    use tower::util::ServiceExt;
+
+    let state = super::test_state();
+    let app = super::build_router(state.clone(), None);
+    let url = "/api/proxies?page=1&page_size=50";
+
+    let first = app
+        .clone()
+        .oneshot(local_request(Method::GET, url))
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(first.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(first["total"], 0);
+
+    let mut node = subhub_core::Proxy::new(
+        "list-cache".into(),
+        subhub_core::ProxyType::Ss,
+        "1.2.3.4".into(),
+        8388,
+    );
+    node.password = Some("pw".into());
+    node.method = Some("aes-256-gcm".into());
+    state.store.lock_ok()[0].proxies.push(node);
+    super::persist_all(&state).unwrap();
+
+    let second = app.oneshot(local_request(Method::GET, url)).await.unwrap();
+    let body = axum::body::to_bytes(second.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(second["total"], 1, "写操作后节点列表缓存必须失效");
+}
+
+#[test]
+fn export_dedup_drops_unusable_and_duplicate_nodes() {
+    use subhub_core::{Proxy, ProxyType, Subscription};
+
+    let node = |name: &str, available: Option<bool>| {
+        let mut p = Proxy::new(name.into(), ProxyType::Ss, "1.2.3.4".into(), 8388);
+        p.password = Some("pw".into());
+        p.method = Some("aes-256-gcm".into());
+        p.available = available;
+        p
+    };
+
+    let alive = node("alive", Some(true));
+    let dead = node("dead", Some(false));
+    let sub = Subscription::new(
+        "sub".into(),
+        "pasted".into(),
+        vec![alive.clone(), dead, alive],
+    );
+
+    let out = super::flatten_dedup_export(&[sub], None);
+    assert_eq!(out.len(), 1, "同指纹只留一个，死节点必须被过滤");
+    assert_eq!(out[0].name, "alive");
+    assert!(out[0].is_usable());
+}
+
+#[test]
+fn export_dedup_respects_sub_id_filter() {
+    use subhub_core::{Proxy, ProxyType, Subscription};
+
+    let node = |name: &str| {
+        let mut p = Proxy::new(name.into(), ProxyType::Ss, "1.2.3.4".into(), 8388);
+        p.password = Some("pw".into());
+        p.method = Some("aes-256-gcm".into());
+        p
+    };
+    let mut a = Subscription::new("A".into(), "pasted".into(), vec![node("A")]);
+    a.id = "sub_a".into();
+    let mut b = Subscription::new("B".into(), "pasted".into(), vec![node("B")]);
+    b.id = "sub_b".into();
+
+    let out = super::flatten_dedup_export(&[a, b], Some(&["sub_b".to_string()]));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].name, "B");
+}
+
+#[test]
+fn sub_content_cache_invalidates_after_writes() {
+    use subhub_core::{Proxy, ProxyType};
+
+    let state = super::test_state();
+    let mut node = Proxy::new("cache-a".into(), ProxyType::Ss, "1.2.3.4".into(), 8388);
+    node.password = Some("pw".into());
+    node.method = Some("aes-256-gcm".into());
+    node.available = Some(true);
+    state.store.lock_ok()[0].proxies.push(node);
+
+    let q: super::SubQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+    let (first, _) = super::build_sub_content(&state, &q).unwrap();
+    assert!(first.contains("cache-a"));
+
+    // 命中缓存时不应该看到新节点，直到数据版本被写操作推进。
+    let (cached, _) = super::build_sub_content(&state, &q).unwrap();
+    assert_eq!(first, cached);
+
+    let mut node = Proxy::new("cache-b".into(), ProxyType::Ss, "5.6.7.8".into(), 8388);
+    node.password = Some("pw".into());
+    node.method = Some("aes-256-gcm".into());
+    node.available = Some(true);
+    state.store.lock_ok()[0].proxies.push(node);
+    super::persist_all(&state).unwrap();
+
+    let (after, _) = super::build_sub_content(&state, &q).unwrap();
+    assert!(after.contains("cache-a"));
+    assert!(after.contains("cache-b"), "写操作后必须重新构建订阅内容");
+}
+
 #[test]
 fn sse_progress_total_matches_active_stages() {
     assert_eq!(super::sse_unit_total(0, false), 0);

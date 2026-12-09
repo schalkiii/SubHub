@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -508,7 +509,10 @@ impl Proxy {
     ///   3. **2-letter country codes** as whole tokens, plus a *safe prefix*
     ///      variant (`us-01`, `jp2` → US/JP) where the code is followed by a
     ///      non-alphabetic char — so `russia`/`usa`/`ukraine` never match.
-    pub fn region(&self) -> String {
+    ///
+    /// 返回 `Cow`：绝大多数命中都是表里的静态两字母码，借用即可；只有国旗
+    /// emoji 需要现场拼两个字母。调用方只是展示或做聚合键时不必再分配。
+    pub fn region_code(&self) -> Cow<'_, str> {
         // 0) flag emoji → 2-letter code (authoritative, highest priority)
         // 相邻两字符滑窗直接扫 `chars()`：旧实现先把名字物化成 `Vec<char>`，
         // 每个节点的每一次地区判定都多一次堆分配（/sub 一轮要判几千次）。
@@ -519,7 +523,10 @@ impl Proxy {
                 if is_flag(a) && is_flag(b) {
                     let c1 = (a as u32 - 0x1F1E6) as u8 + b'A';
                     let c2 = (b as u32 - 0x1F1E6) as u8 + b'A';
-                    return format!("{}{}", c1 as char, c2 as char);
+                    let mut code = String::with_capacity(2);
+                    code.push(c1 as char);
+                    code.push(c2 as char);
+                    return Cow::Owned(code);
                 }
             }
             prev = Some(b);
@@ -746,15 +753,9 @@ impl Proxy {
         ];
         for (needle, code) in NAME_TABLE {
             if hay.contains(needle) {
-                return code.to_string();
+                return Cow::Borrowed(*code);
             }
         }
-
-        // tokenize for code matching
-        let tokens: Vec<&str> = hay
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .collect();
 
         // 2) 3-letter codes as whole tokens only (avoids substring pitfalls)
         const CODE3_TABLE: &[(&str, &str)] = &[
@@ -821,10 +822,13 @@ impl Proxy {
             ("pmi", "ES"),
             ("agp", "ES"),
         ];
-        for t in &tokens {
+        for t in hay.split(|c: char| !c.is_alphanumeric()) {
+            if t.is_empty() {
+                continue;
+            }
             for (code, region) in CODE3_TABLE {
-                if t == code {
-                    return region.to_string();
+                if t == *code {
+                    return Cow::Borrowed(*region);
                 }
             }
         }
@@ -925,9 +929,12 @@ impl Proxy {
             ("uy", "UY"),
             ("cn", "CN"),
         ];
-        for t in &tokens {
+        for t in hay.split(|c: char| !c.is_alphanumeric()) {
+            if t.is_empty() {
+                continue;
+            }
             for (code, region) in CODE_TABLE {
-                let matches = t == code
+                let matches = t == *code
                     || (t.len() > code.len()
                         && t.starts_with(code)
                         && t[code.len()..]
@@ -935,11 +942,16 @@ impl Proxy {
                             .next()
                             .is_some_and(|c| !c.is_alphabetic()));
                 if matches {
-                    return region.to_string();
+                    return Cow::Borrowed(*region);
                 }
             }
         }
-        "OTHER".to_string()
+        Cow::Borrowed("OTHER")
+    }
+
+    /// 兼容旧调用方的拥有型版本；热路径请用 [`Self::region_code`] 避免分配。
+    pub fn region(&self) -> String {
+        self.region_code().into_owned()
     }
 
     /// 用于去重和把测速结果映射回节点的稳定身份。
@@ -955,7 +967,8 @@ impl Proxy {
     ///
     /// 字段里的 `|` 和反斜杠都会转义，避免分隔符被误认为字段边界。`name` 也是
     /// 指纹的一部分，因此改名会生成新身份，不继承旧测速结果。
-    pub fn fingerprint(&self) -> String {
+    #[cfg(test)]
+    fn fingerprint_legacy(&self) -> String {
         let esc = |v: &str| v.replace('\\', "\\\\").replace('|', "\\|");
         let s = |o: &Option<String>| esc(&o.clone().unwrap_or_default());
         let b = |o: &Option<bool>| {
@@ -1201,6 +1214,321 @@ impl Proxy {
             esc(&self.name),
             cred
         )
+    }
+
+    /// 快速版指纹：整条指纹只分配一个 `String`，字段直接追加。
+    ///
+    /// 旧实现每个字段都先 `replace` 两次、再用 `format!` 拼 `cred`，最后
+    /// `extra` 还要 `Vec<String>` + `join`；一个节点十几到二十几次分配。
+    /// 仪表盘 / 节点列表 / 导出每次轮询都要对几千个节点算指纹，这部分分配
+    /// 是主要热点。输出格式与旧实现逐字节一致（由测试里的
+    /// `fingerprint_fast_matches_legacy` 做差分校验）。
+    pub fn fingerprint(&self) -> String {
+        let mut out = String::with_capacity(160);
+        self.write_fingerprint(&mut out);
+        out
+    }
+
+    fn write_fingerprint(&self, out: &mut String) {
+        use std::fmt::Write as _;
+
+        out.push_str(self.type_.as_str());
+        out.push('|');
+        Self::push_escaped(out, &self.server);
+        out.push('|');
+        let _ = write!(out, "{}", self.port);
+        out.push('|');
+        Self::push_escaped(out, &self.name);
+        out.push('|');
+
+        match self.type_ {
+            ProxyType::Vmess | ProxyType::Vless => {
+                Self::push_opt_escaped(out, &self.uuid);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.network);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.sni);
+                out.push('|');
+                Self::push_opt_bool(out, self.tls);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.path);
+                out.push('|');
+                let _ = write!(out, "{}", self.alter_id.unwrap_or_default());
+                out.push('|');
+                Self::push_opt_escaped(out, &self.cipher);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.flow);
+            }
+            ProxyType::Tuic => {
+                Self::push_opt_escaped(out, &self.uuid);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.network);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.sni);
+                out.push('|');
+                Self::push_opt_bool(out, self.tls);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.path);
+                out.push('|');
+                let _ = write!(out, "{}", self.alter_id.unwrap_or_default());
+                out.push('|');
+                Self::push_opt_escaped(out, &self.cipher);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.flow);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.password);
+            }
+            ProxyType::Ss => {
+                if let Some(method) = self.ss_method_value() {
+                    Self::push_escaped(out, method);
+                }
+                out.push('|');
+                Self::push_opt_escaped(out, &self.password);
+            }
+            ProxyType::Trojan | ProxyType::Hysteria2 | ProxyType::AnyTls => {
+                Self::push_opt_escaped(out, &self.password);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.sni);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.host);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.network);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.path);
+            }
+            ProxyType::Socks5 | ProxyType::Http => {
+                Self::push_opt_escaped(out, &self.password);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.sni);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.host);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.network);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.path);
+                out.push('|');
+                Self::push_opt_bool(out, self.tls);
+            }
+            _ => {
+                Self::push_opt_escaped(out, &self.uuid);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.password);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.sni);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.host);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.network);
+                out.push('|');
+                Self::push_opt_escaped(out, &self.path);
+            }
+        }
+
+        // 以下字段只在存在时追加，顺序与旧实现完全一致；节点没有这些字段
+        // 时指纹保持原样，已有测速健康数据不会因为升级而失配。
+        if matches!(
+            self.type_,
+            ProxyType::Vmess | ProxyType::Vless | ProxyType::Tuic
+        ) {
+            if let Some(h) = self.host.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str("|h=");
+                Self::push_escaped(out, h);
+            }
+            if let Some(svc) = self.service_name.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str("|svc=");
+                Self::push_escaped(out, svc);
+            }
+            if self.reality {
+                out.push_str("|reality");
+                if let Some(pk) = self.reality_public_key.as_deref().filter(|s| !s.is_empty()) {
+                    out.push_str("|pk=");
+                    Self::push_escaped(out, pk);
+                }
+                if let Some(sid) = self.reality_short_id.as_deref().filter(|s| !s.is_empty()) {
+                    out.push_str("|sid=");
+                    Self::push_escaped(out, sid);
+                }
+            }
+        }
+        if self.type_ == ProxyType::Trojan {
+            if let Some(svc) = self.service_name.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str("|svc=");
+                Self::push_escaped(out, svc);
+            }
+            if let Some(flow) = self.flow.as_deref().filter(|flow| !flow.is_empty()) {
+                out.push_str("|flow=");
+                Self::push_escaped(out, flow);
+            }
+        }
+        if matches!(
+            self.type_,
+            ProxyType::Vmess
+                | ProxyType::Vless
+                | ProxyType::Trojan
+                | ProxyType::AnyTls
+                | ProxyType::Socks5
+                | ProxyType::Http
+        ) {
+            if let Some(fp) = self.fingerprint.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str("|ufp=");
+                Self::push_escaped(out, fp);
+            }
+        }
+        if self.skip_cert_verify == Some(true) {
+            out.push_str("|insecure=1");
+        }
+        if matches!(self.type_, ProxyType::Socks5 | ProxyType::Http) {
+            if let Some(user) = self
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("user"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|user| !user.is_empty())
+            {
+                out.push_str("|user=");
+                Self::push_escaped(out, user);
+            }
+        }
+        if self.type_ == ProxyType::Ss {
+            if let Some(plugin) = self.plugin.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str("|plugin=");
+                Self::push_escaped(out, plugin);
+            }
+            if let Some(opts) = self.plugin_opts.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str("|opts=");
+                Self::push_escaped(out, opts);
+            }
+        }
+        if self.type_ == ProxyType::Hysteria2 {
+            if let Some(obfs) = self.obfs.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str("|obfs=");
+                Self::push_escaped(out, obfs);
+            }
+            if let Some(pw) = self.obfs_password.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str("|opw=");
+                Self::push_escaped(out, pw);
+            }
+            if let Some(min) = self.obfs_min_packet_size {
+                out.push_str("|gmin=");
+                let _ = write!(out, "{min}");
+            }
+            if let Some(max) = self.obfs_max_packet_size {
+                out.push_str("|gmax=");
+                let _ = write!(out, "{max}");
+            }
+            if let Some(up) = self.up_mbps {
+                out.push_str("|up=");
+                let _ = write!(out, "{up}");
+            }
+            if let Some(down) = self.down_mbps {
+                out.push_str("|down=");
+                let _ = write!(out, "{down}");
+            }
+            if let Some(ports) = self.ports.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str("|ports=");
+                Self::push_escaped(out, ports);
+            }
+            if let Some(hop) = self.hop_interval {
+                out.push_str("|hop=");
+                let _ = write!(out, "{hop}");
+            }
+        }
+        if let Some(alpn) = &self.alpn {
+            if !alpn.is_empty() {
+                out.push_str("|alpn=");
+                for (i, value) in alpn.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    Self::push_escaped_alpn(out, value);
+                }
+            }
+        }
+        if self.type_ == ProxyType::Tuic {
+            if let Some(cc) = &self.congestion_control {
+                out.push_str("|cc=");
+                Self::push_escaped(out, cc);
+            }
+            if let Some(mode) = &self.udp_relay_mode {
+                out.push_str("|urm=");
+                Self::push_escaped(out, mode);
+            }
+            if let Some(v) = self.udp_over_stream {
+                out.push_str(if v { "|uos=1" } else { "|uos=0" });
+            }
+            if let Some(v) = self.zero_rtt_handshake {
+                out.push_str(if v { "|zrtt=1" } else { "|zrtt=0" });
+            }
+            if let Some(ms) = self.heartbeat_interval_ms {
+                out.push_str("|hb=");
+                let _ = write!(out, "{ms}");
+            }
+            if let Some(size) = self.max_udp_relay_packet_size {
+                out.push_str("|murps=");
+                let _ = write!(out, "{size}");
+            }
+            if let Some(streams) = self.max_open_streams {
+                out.push_str("|mos=");
+                let _ = write!(out, "{streams}");
+            }
+            if let Some(v) = self.disable_sni {
+                out.push_str(if v { "|dsni=1" } else { "|dsni=0" });
+            }
+            if let Some(v) = self.fast_open {
+                out.push_str(if v { "|fo=1" } else { "|fo=0" });
+            }
+        }
+    }
+
+    fn push_escaped(out: &mut String, value: &str) {
+        if !value
+            .as_bytes()
+            .iter()
+            .any(|byte| *byte == b'\\' || *byte == b'|')
+        {
+            out.push_str(value);
+            return;
+        }
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '|' => out.push_str("\\|"),
+                _ => out.push(ch),
+            }
+        }
+    }
+
+    fn push_escaped_alpn(out: &mut String, value: &str) {
+        if !value
+            .as_bytes()
+            .iter()
+            .any(|byte| *byte == b'\\' || *byte == b'|' || *byte == b',')
+        {
+            out.push_str(value);
+            return;
+        }
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '|' => out.push_str("\\|"),
+                ',' => out.push_str("\\,"),
+                _ => out.push(ch),
+            }
+        }
+    }
+
+    fn push_opt_escaped(out: &mut String, value: &Option<String>) {
+        if let Some(value) = value {
+            Self::push_escaped(out, value);
+        }
+    }
+
+    fn push_opt_bool(out: &mut String, value: Option<bool>) {
+        match value {
+            Some(true) => out.push('1'),
+            Some(false) => out.push('0'),
+            None => {}
+        }
     }
 
     /// Whether this node has all type-specific required fields for a
@@ -1462,11 +1790,16 @@ impl Proxy {
     /// 检测（或检测为空）时回退到从名字猜测的 `region()`。让地区筛选 / 地区分布
     /// 与列表显示保持一致——列表列本身就是 `outbound_country || region`。
     pub fn effective_region(&self) -> String {
-        self.outbound_country
-            .as_ref()
-            .filter(|c| !c.is_empty())
-            .cloned()
-            .unwrap_or_else(|| self.region())
+        self.effective_region_code().into_owned()
+    }
+
+    /// [`Self::effective_region`] 的借用版本：出口国家已知时直接借用，
+    /// 否则走 `region_code`。仪表盘按地区聚合时每轮要判几千个节点。
+    pub fn effective_region_code(&self) -> Cow<'_, str> {
+        match self.outbound_country.as_deref() {
+            Some(c) if !c.is_empty() => Cow::Borrowed(c),
+            _ => self.region_code(),
+        }
     }
 }
 
@@ -1537,6 +1870,213 @@ mod tests {
             s1.fingerprint(),
             s2.fingerprint(),
             "different ss password must differ"
+        );
+    }
+
+    #[test]
+    fn fingerprint_fast_matches_legacy() {
+        // 差分测试：快速实现必须与旧实现逐字节一致。旧实现只在本测试编译，
+        // 不进入生产二进制。覆盖所有 ProxyType 分支、可选字段、转义字符和
+        // `alter_id == None`（旧实现写 "0" 而不是空串）。
+        let mut cases: Vec<Proxy> = Vec::new();
+
+        for (i, type_) in [
+            ProxyType::Ss,
+            ProxyType::Trojan,
+            ProxyType::Vmess,
+            ProxyType::Vless,
+            ProxyType::Hysteria2,
+            ProxyType::Tuic,
+            ProxyType::Socks5,
+            ProxyType::Http,
+            ProxyType::Wireguard,
+            ProxyType::AnyTls,
+            ProxyType::Other,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cases.push(Proxy::new(
+                format!("empty-{i}"),
+                type_,
+                format!("srv-{i}.example.com"),
+                1000 + i as u16,
+            ));
+        }
+
+        let mut vmess = Proxy::new("A|B\\C".into(), ProxyType::Vmess, "ho|st\\1".into(), 443);
+        vmess.uuid = Some("u|\\".into());
+        vmess.network = Some("ws".into());
+        vmess.sni = Some("sni.example.com".into());
+        vmess.tls = Some(true);
+        vmess.path = Some("/p|\\".into());
+        vmess.alter_id = Some(7);
+        vmess.cipher = Some("auto".into());
+        vmess.flow = Some("xtls-rprx-vision".into());
+        vmess.host = Some("h|\\".into());
+        vmess.service_name = Some("svc|\\".into());
+        vmess.reality = true;
+        vmess.reality_public_key = Some("pk|\\".into());
+        vmess.reality_short_id = Some("sid|\\".into());
+        vmess.fingerprint = Some("chrome|\\".into());
+        vmess.skip_cert_verify = Some(true);
+        vmess.alpn = Some(vec!["h2".into(), "h|3,\\".into()]);
+        cases.push(vmess);
+
+        let mut vless = Proxy::new("vless".into(), ProxyType::Vless, "1.1.1.1".into(), 443);
+        vless.uuid = Some("u".into());
+        vless.network = Some("grpc".into());
+        vless.service_name = Some("svc".into());
+        vless.reality = true;
+        vless.reality_public_key = Some("pk".into());
+        vless.reality_short_id = Some("sid".into());
+        vless.fingerprint = Some("firefox".into());
+        cases.push(vless);
+
+        let mut tuic = Proxy::new("tuic".into(), ProxyType::Tuic, "2.2.2.2".into(), 443);
+        tuic.uuid = Some("u".into());
+        tuic.password = Some("pw|\\".into());
+        tuic.network = Some("udp".into());
+        tuic.sni = Some("sni".into());
+        tuic.tls = Some(false);
+        tuic.path = Some("/p".into());
+        tuic.alter_id = Some(3);
+        tuic.cipher = Some("c".into());
+        tuic.flow = Some("f".into());
+        tuic.host = Some("h".into());
+        tuic.service_name = Some("svc".into());
+        tuic.congestion_control = Some("bbr".into());
+        tuic.udp_relay_mode = Some("native".into());
+        tuic.udp_over_stream = Some(true);
+        tuic.zero_rtt_handshake = Some(false);
+        tuic.heartbeat_interval_ms = Some(10_000);
+        tuic.max_udp_relay_packet_size = Some(1252);
+        tuic.max_open_streams = Some(100);
+        tuic.disable_sni = Some(true);
+        tuic.fast_open = Some(false);
+        tuic.alpn = Some(vec!["h3".into()]);
+        cases.push(tuic);
+
+        let mut ss = Proxy::new("ss".into(), ProxyType::Ss, "3.3.3.3".into(), 8388);
+        ss.method = Some("aes-256-gcm".into());
+        ss.password = Some("pw|\\".into());
+        ss.plugin = Some("obfs-local".into());
+        ss.plugin_opts = Some("obfs=http;obfs-host=x".into());
+        cases.push(ss);
+
+        let mut trojan = Proxy::new("trojan".into(), ProxyType::Trojan, "4.4.4.4".into(), 443);
+        trojan.password = Some("pw".into());
+        trojan.sni = Some("sni".into());
+        trojan.host = Some("h".into());
+        trojan.network = Some("tcp".into());
+        trojan.path = Some("/p".into());
+        trojan.service_name = Some("svc".into());
+        trojan.flow = Some("xtls".into());
+        trojan.fingerprint = Some("chrome".into());
+        trojan.skip_cert_verify = Some(true);
+        cases.push(trojan);
+
+        let mut anytls = Proxy::new("anytls".into(), ProxyType::AnyTls, "5.5.5.5".into(), 443);
+        anytls.password = Some("pw".into());
+        anytls.sni = Some("sni".into());
+        anytls.host = Some("h".into());
+        anytls.network = Some("tcp".into());
+        anytls.path = Some("/p".into());
+        anytls.fingerprint = Some("chrome".into());
+        cases.push(anytls);
+
+        let mut socks = Proxy::new("socks".into(), ProxyType::Socks5, "6.6.6.6".into(), 1080);
+        socks.password = Some("pw".into());
+        socks.sni = Some("sni".into());
+        socks.host = Some("h".into());
+        socks.network = Some("tcp".into());
+        socks.path = Some("/p".into());
+        socks.tls = Some(true);
+        socks.fingerprint = Some("chrome".into());
+        socks.extra = Some(serde_json::json!({"user": "u|\\"}));
+        cases.push(socks);
+
+        let mut http = Proxy::new("http".into(), ProxyType::Http, "7.7.7.7".into(), 8080);
+        http.password = Some("pw".into());
+        http.sni = Some("sni".into());
+        http.host = Some("h".into());
+        http.network = Some("tcp".into());
+        http.path = Some("/p".into());
+        http.tls = Some(false);
+        http.extra = Some(serde_json::json!({"user": "u"}));
+        cases.push(http);
+
+        let mut hy2 = Proxy::new("hy2".into(), ProxyType::Hysteria2, "8.8.8.8".into(), 443);
+        hy2.password = Some("pw|\\".into());
+        hy2.sni = Some("sni".into());
+        hy2.host = Some("h".into());
+        hy2.network = Some("udp".into());
+        hy2.path = Some("/p".into());
+        hy2.obfs = Some("salamander".into());
+        hy2.obfs_password = Some("opw|\\".into());
+        hy2.obfs_min_packet_size = Some(512);
+        hy2.obfs_max_packet_size = Some(1200);
+        hy2.up_mbps = Some(100);
+        hy2.down_mbps = Some(500);
+        hy2.ports = Some("1000-2000".into());
+        hy2.hop_interval = Some(15);
+        cases.push(hy2);
+
+        let mut other = Proxy::new("other".into(), ProxyType::Other, "9.9.9.9".into(), 1);
+        other.uuid = Some("u".into());
+        other.password = Some("pw".into());
+        other.sni = Some("sni".into());
+        other.host = Some("h".into());
+        other.network = Some("tcp".into());
+        other.path = Some("/p".into());
+        cases.push(other);
+
+        for p in &cases {
+            assert_eq!(
+                p.fingerprint(),
+                p.fingerprint_legacy(),
+                "快速指纹与旧实现不一致: {} ({:?})",
+                p.name,
+                p.type_
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run with --release --ignored"]
+    fn bench_fingerprint_fast_vs_legacy() {
+        let mut p = Proxy::new("bench".into(), ProxyType::Vmess, "1.2.3.4".into(), 443);
+        p.uuid = Some("uuid-1234".into());
+        p.network = Some("ws".into());
+        p.sni = Some("sni.example.com".into());
+        p.tls = Some(true);
+        p.path = Some("/ws?ed=2048".into());
+        p.alter_id = Some(0);
+        p.cipher = Some("auto".into());
+        p.flow = Some("xtls-rprx-vision".into());
+        p.host = Some("cdn.example.com".into());
+        p.service_name = Some("grpc-svc".into());
+        p.fingerprint = Some("chrome".into());
+        p.alpn = Some(vec!["h2".into(), "http/1.1".into()]);
+
+        let n = 200_000usize;
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(p.fingerprint_legacy());
+        }
+        let legacy = start.elapsed();
+
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(p.fingerprint());
+        }
+        let fast = start.elapsed();
+
+        let legacy_ns = legacy.as_nanos() as f64 / n as f64;
+        let fast_ns = fast.as_nanos() as f64 / n as f64;
+        eprintln!(
+            "[bench] fingerprint legacy {legacy_ns:.1} ns/op, fast {fast_ns:.1} ns/op, speedup {:.2}x",
+            legacy_ns / fast_ns
         );
     }
 

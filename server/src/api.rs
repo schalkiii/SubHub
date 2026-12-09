@@ -67,7 +67,7 @@ pub struct ExportReq {
     pub top_n: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, PartialEq, Eq)]
 
 pub struct ListQuery {
     pub r#type: Option<String>,
@@ -118,7 +118,7 @@ pub struct ProxiesResp {
 /// Query params for the direct-pull local subscription URL (`GET /sub`).
 /// Lets a proxy client (mihomo/clash/etc.) subscribe to the merged output and
 /// optionally encode a small transform pipeline via the URL itself.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, PartialEq, Eq)]
 
 pub struct SubQuery {
     pub format: Option<String>,
@@ -428,7 +428,7 @@ pub struct CountResp {
     pub subscriptions: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 
 pub struct SubSummary {
     pub id: String,
