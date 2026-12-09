@@ -79,6 +79,14 @@ impl Db {
 
         // best-effort WAL for concurrent readers (the API + a background task)
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        // Closing the last connection must not force a WAL checkpoint: settings
+        // writes open a short-lived connection each time, and a checkpoint on
+        // every close turns a 400-byte update into a multi-millisecond fsync.
+        // Autocheckpoint still runs during writes, so the WAL stays bounded.
+        let _ = conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
         // `synchronous` is a per-connection pragma (unlike journal_mode it is
         // *not* stored in the file), so it is re-applied in `connect()`.
 
@@ -113,6 +121,11 @@ impl Db {
         let conn = rusqlite::Connection::open(&self.path).ok()?;
         let _ = conn.pragma_update(None, "busy_timeout", 5000);
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        // See `open`: short-lived writers must not checkpoint on close.
+        let _ = conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
         Some(conn)
     }
 

@@ -14,6 +14,16 @@ fn validate_engine_bin(value: &str) -> Result<Option<String>, String> {
     if value.is_empty() {
         return Ok(None);
     }
+    // `std::fs::canonicalize` on Windows returns a verbatim path
+    // (`\\?\C:\...`). That path must round-trip through GET/POST settings and
+    // config import, so accept the prefix again instead of rejecting it as UNC.
+    #[cfg(windows)]
+    let value = {
+        if value.len() >= 8 && value[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+            return Err("engine_bin 必须是本地可执行文件，不能是 UNC 路径".into());
+        }
+        value.strip_prefix(r"\\?\").unwrap_or(value)
+    };
     if value.starts_with(r"\\") || value.starts_with("//") {
         return Err("engine_bin 必须是本地可执行文件，不能是 UNC 路径".into());
     }
@@ -42,7 +52,12 @@ fn validate_engine_bin(value: &str) -> Result<Option<String>, String> {
             return Err("engine_bin 文件必须具有可执行权限".into());
         }
     }
-    Ok(Some(canonical.to_string_lossy().to_string()))
+    let canonical = canonical.to_string_lossy();
+    // Persist the user-facing path, not the verbatim `\\?\` form: it is what
+    // the settings dialog shows and what the next round-trip validates.
+    #[cfg(windows)]
+    let canonical = canonical.strip_prefix(r"\\?\").unwrap_or(&canonical);
+    Ok(Some(canonical.to_string()))
 }
 
 /// Validate the listening address. It must be an IP literal (IPv4 or IPv6)
@@ -141,55 +156,86 @@ pub(crate) fn apply_settings(state: &AppState, req: SettingsReq) -> Result<Setti
         .transpose()?;
     let mut entries = Vec::new();
     if let Some(value) = req.use_proxy {
-        entries.push(("use_proxy".into(), if value { "1" } else { "0" }.into()));
+        if *state.use_proxy.lock_ok() != value {
+            entries.push(("use_proxy".into(), if value { "1" } else { "0" }.into()));
+        }
     }
     if let Some(seconds) = req.auto_refresh_sec {
-        entries.push((
-            "auto_refresh_sec".into(),
-            clamp_schedule(seconds).to_string(),
-        ));
+        let next = clamp_schedule(seconds);
+        if *state.auto_refresh_sec.lock_ok() != next {
+            entries.push(("auto_refresh_sec".into(), next.to_string()));
+        }
     }
     if let Some(seconds) = req.node_health_check_sec {
-        entries.push((
-            "node_health_check_sec".into(),
-            clamp_schedule(seconds).to_string(),
-        ));
+        let next = clamp_schedule(seconds);
+        if *state.node_health_check_sec.lock_ok() != next {
+            entries.push(("node_health_check_sec".into(), next.to_string()));
+        }
     }
     if let Some(proxy) = &req.default_fetch_proxy {
-        entries.push(("default_fetch_proxy".into(), proxy.trim().to_string()));
+        let value = proxy.trim();
+        let next = (!value.is_empty()).then(|| value.to_string());
+        if state.default_fetch_proxy.lock_ok().as_deref() != next.as_deref() {
+            entries.push(("default_fetch_proxy".into(), value.to_string()));
+        }
     }
     if let Some(value) = req.top_n {
-        entries.push(("top_n".into(), value.min(100_000).to_string()));
+        let next = value.min(100_000);
+        if *state.top_n.lock_ok() != next {
+            entries.push(("top_n".into(), next.to_string()));
+        }
     }
     if let Some(engine) = &validated_engine_bin {
-        entries.push((
-            "engine_bin".into(),
-            engine.as_deref().unwrap_or_default().into(),
-        ));
+        if state.engine_bin.lock_ok().as_deref() != engine.as_deref() {
+            entries.push((
+                "engine_bin".into(),
+                engine.as_deref().unwrap_or_default().into(),
+            ));
+        }
     }
     if let Some(value) = req.remove_after_fails {
-        entries.push(("remove_after_fails".into(), value.min(1000).to_string()));
+        let next = value.min(1000);
+        if *state.remove_after_fails.lock_ok() != next {
+            entries.push(("remove_after_fails".into(), next.to_string()));
+        }
     }
     if let Some(value) = req.remove_sub_after_days {
-        entries.push(("remove_sub_after_days".into(), value.min(3650).to_string()));
+        let next = value.min(3650);
+        if *state.remove_sub_after_days.lock_ok() != next {
+            entries.push(("remove_sub_after_days".into(), next.to_string()));
+        }
     }
     if let Some(host) = &validated_external_host {
-        entries.push((
-            "external_host".into(),
-            host.as_deref().unwrap_or_default().into(),
-        ));
+        if state.external_host.lock_ok().as_deref() != host.as_deref() {
+            entries.push((
+                "external_host".into(),
+                host.as_deref().unwrap_or_default().into(),
+            ));
+        }
     }
     if let Some(Some(bind)) = &validated_bind_addr {
-        entries.push(("bind_addr".into(), bind.clone()));
+        if state.bind_addr.lock_ok().as_str() != bind.as_str() {
+            entries.push(("bind_addr".into(), bind.clone()));
+        }
     }
     if let Some(user) = &req.github_user {
-        entries.push(("github_user".into(), user.trim().to_string()));
+        let value = user.trim();
+        let next = (!value.is_empty()).then(|| value.to_string());
+        if state.github_user.lock_ok().as_deref() != next.as_deref() {
+            entries.push(("github_user".into(), value.to_string()));
+        }
     }
     if let Some(credential) = &req.github_token {
-        entries.push(("github_token".into(), credential.trim().to_string()));
+        let value = credential.trim();
+        let next = (!value.is_empty()).then(|| value.to_string());
+        if state.github_token.lock_ok().as_deref() != next.as_deref() {
+            entries.push(("github_token".into(), value.to_string()));
+        }
     }
-    if let Some(db) = &state.db {
-        db.meta_set_many(&entries)?;
+    if !entries.is_empty() {
+        if let Some(db) = &state.db {
+            db.meta_set_many(&entries)?;
+        }
     }
 
     if let Some(value) = req.use_proxy {
@@ -289,8 +335,14 @@ mod tests {
     #[test]
     fn engine_bin_accepts_current_executable() {
         let executable = std::env::current_exe().unwrap();
-        let validated = validate_engine_bin(&executable.to_string_lossy()).unwrap();
-        assert!(validated.is_some());
+        let validated = validate_engine_bin(&executable.to_string_lossy())
+            .unwrap()
+            .unwrap();
+        // The canonicalized path is persisted and shown in the settings dialog;
+        // it must not keep the Windows verbatim prefix, otherwise the next
+        // GET -> POST round-trip is rejected as a UNC path.
+        assert!(!validated.starts_with(r"\\?\"));
+        assert!(validate_engine_bin(&validated).unwrap().is_some());
     }
 
     #[test]
