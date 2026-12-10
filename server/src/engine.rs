@@ -910,7 +910,7 @@ async fn delay_via_api(
     // delay 字段，被 `unwrap_or(0)` 当成「节点不通」直接返回 None 且**不重试**，
     // 导致冷启动/抖动节点被大规模误判为死节点（严重假阴性）。判据必须是
     // 「delay 字段**是否存在**」，而不是「取值是否为 0」。
-    for attempt in 0..3 {
+    for attempt in 0..DELAY_API_MAX_ATTEMPTS {
         match client.get(&url).send().await {
             Ok(r) => {
                 let status = r.status();
@@ -920,8 +920,10 @@ async fn delay_via_api(
                         if let Some(d) = j.get("delay").and_then(|v| v.as_u64()) {
                             return if d > 0 { Some(d) } else { None };
                         }
-                        if attempt == 2 {
-                            eprintln!("[engine] delay 探测失败 ({node_name}): HTTP {status} {j}");
+                        if attempt + 1 == DELAY_API_MAX_ATTEMPTS {
+                            eprintln!(
+                                "[engine] delay 探测失败 ({node_name}): HTTP {status} {j}，已重试 {DELAY_API_MAX_ATTEMPTS} 次"
+                            );
                         }
                     }
                     Err(e) => eprintln!("[engine] delay 响应解析失败 ({node_name}): {e}"),
@@ -929,8 +931,8 @@ async fn delay_via_api(
             }
             Err(e) => eprintln!("[engine] delay 请求失败 ({node_name}): {e}"),
         }
-        if attempt < 2 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        if attempt + 1 < DELAY_API_MAX_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(DELAY_API_RETRY_BACKOFF_MS)).await;
         }
     }
     None
@@ -1130,6 +1132,12 @@ pub async fn probe_all(task: ProbeTask<'_>) -> Vec<EngineProbe> {
 /// 「可用·未实测」的主因）。这里给存活探测一个 8s 下限；它只是异常时的上限，
 /// 不会影响本就快速返回的探测，也不会拖快节点。
 const HTTP_PROBE_MIN_TIMEOUT_MS: u64 = 8_000;
+
+/// `/proxies/{name}/delay` 在共享批次冷启动或 64 并发时偶尔返回 503/504，
+/// 这是引擎排队/初始化，不是节点结论。给这类“没有 delay 字段”的响应多留
+/// 几次重试；`delay == 0` 仍是节点侧明确失败，不进入慢重试。
+const DELAY_API_MAX_ATTEMPTS: usize = 5;
+const DELAY_API_RETRY_BACKOFF_MS: u64 = 500;
 
 /// 拉起一次 engine，在同一进程/连接内完成 `plan` 要求的全部探测。
 async fn probe_one(

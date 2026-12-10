@@ -13,9 +13,10 @@ TCP 能连、HTTP 返回 400、3xx 跳转、mihomo 的 `delay` 大于 0，都不
   `/proxies/{name}/delay`；该接口对这类节点会固定返回 503。
   应单节点启动引擎，从 mixed 入站发真实 HTTP 请求。
 - 共享批次的 `delay` 只能做初筛。初筛通过的节点还要至少用一种独立客户端复核：
-  1. 应用自身的严格 204 探测；
-  2. sing-box 单节点配置；
-  3. mihomo 单节点配置 + 独立 mixed 端口。
+  1. mihomo 单节点配置 + 独立 mixed 端口，真实请求 204；
+  2. sing-box 单节点配置，真实请求 204；
+  3. 另一种独立 HTTP 客户端（必须确认没有绕过代理）。
+  应用自身的共享 `/delay` 不算严格复核。
 - “可用”必须同时满足“引擎启动成功、代理请求真实返回 204、
   独立客户端能复现”；“不可用”至少要说明是超时、认证失败、TLS 失败
   还是协议不支持，不能只写一个 false。
@@ -56,9 +57,12 @@ curl.exe --noproxy "" --proxy http://127.0.0.1:3005 `
 | sing-box 拒载 | mihomo 的 unsafe 指纹不被接受 | 非 REALITY 省略，REALITY 回退 chrome |
 | 节点名相同导致测错 | 共享批次按名称查代理，重名会冲突 | 用唯一名称或指纹映射 |
 | YAML 里 `@` 开头解析失败 | plain scalar 的保留起始字符 | 对保留字符和特殊组合加引号 |
+| 审计脚本一启动就 bind 失败 | 固定 `29700+worker` 端口被上一轮或本机进程占用 | 每个测试动态申请空闲端口，不复用固定段 |
+| 应用重测突然多出 false | 共享批次冷启动高并发时 `/delay` 返回 503/504；`delay==0` 也不重试 | 不拿一次应用结果定死；对原可用节点单节点复测 |
+| 同一节点 mihomo 失败、sing-box 通过 | curl 在 Windows 走 Schannel，和 mihomo/sing-box 的 Go TLS 栈不同 | 记录为客户端差异，用另一套 204 复核，不直接判死 |
 | 本机全量测试超时 | Tauri 依赖冷构建超过本地门禁时限 | 本地按 core/server 跑，完整门禁交给 CI |
 
-## 5. 本轮结果
+## 5. R14 结果
 
 - 真实库旧“可用”58 个，严格 HTTPS 204 后只剩 22 个，36 个是假阳性。
 - 调试库旧“可用”74 个，严格后只剩 27 个。
@@ -72,7 +76,21 @@ curl.exe --noproxy "" --proxy http://127.0.0.1:3005 `
 - 18 个翻转节点与 mihomo 单节点结果完全一致；sing-box 对其中 16 个
   通过，`>🇭🇰HK|Ms...`、`香港_1` 两个 anytls 是客户端差异。
 
-## 6. 遗留
+## 6. R15 当前 40 个可用节点
+
+- 40 个当前可用节点逐个用 mihomo 单节点和 sing-box 单节点复核：
+  **sing-box 40/40 返回 204，mihomo 39/40 返回 204**。
+- 唯一 mihomo 失败的是一个 HTTP 节点；curl 走 mihomo 时 Windows Schannel
+  握手失败，sing-box 下同一节点 204，属于客户端 TLS 差异，不判死。
+- 应用自身第一轮 `tested=40, reachable=38`，两个 AnyTLS false；独立
+  mihomo 和 sing-box 都 204，应用随后连续 3 次复测全部通过，真实库恢复
+  到 40 个可用。说明应用共享 `delay` 的单次 false 不能当最终结论。
+- 当前 40 个节点没有发现假阳性；共享 `delay` 的非 204 假阳性、
+  `delay==0` 不重试仍是代码风险。共享 `/delay` 的 503/504 已从 3 次
+  提高到 5 次，新发布版已替换到 `dist\subhub-app.exe` 并重启；详见
+  `docs/AUDIT-REPORT-2026-12-10-R15.md`。
+
+## 7. 遗留
 
 - `available=null` 的 1943 个节点本来就没有结论，未纳入真假判定。
 - AnyTLS 的 `>🇭🇰HK|Ms...`、`香港_1` 在 sing-box 下失败、mihomo 下通过；当前按客户端差异记录。

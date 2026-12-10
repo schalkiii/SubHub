@@ -27,9 +27,14 @@ Tauri v2 桌面壳。
   `subhub-app.exe`；只构建/重启 server 对用户**完全无效**。
 - **构建前先 `Stop-Process subhub-app`**，否则 exe 被占用、
   `failed to remove file ... subhub-app.exe`。
-- **DB 路径相对进程 CWD**：从 `target\release` 目录启动才读
-  `target/release/data/subhub.db`（真数据）；从项目根启动会读项目根的空库、误建空文件、节点全丢。重启前务必
-  `cd target/release` 或用 `-WorkingDirectory target/release` 启动。
+- **发布版必须替换 `dist\subhub-app.exe` 并重启**：`cargo build --release` 只产出
+  target 里的 exe，不算交付；用户实际运行的是 `dist\subhub-app.exe`。共享
+  `Z:\rust_target` 构建遇到 `h2` `STATUS_ACCESS_VIOLATION` 或 cargo 锁竞争时，用独立
+  `CARGO_TARGET_DIR=Z:\rust_target\subhub-app` 构建；成功后再覆盖 dist 并重启。
+- **DB 路径相对进程 CWD**：用户当前从 `dist` 启动，真库是
+  `dist\data\subhub.db`；从 `target\release` 启动会读另一份库，节点数可能完全不同。
+  重启桌面端必须用 `-WorkingDirectory D:\workspace\sub-aggregate\dist`，并清掉
+  `SUBHUB_*` 环境变量。
 - WebUI 静态资源：磁盘优先（源码 `webui/`，可用 `SUBHUB_WEBUI_DIR` 覆盖）→
   exe 内嵌副本兜底。改前端重启即生效；发行版更新内嵌副本需重新构建 app。
 - 新增全局设置字段需同步以下 7 处，漏改会 E0063：`AppState` 字段、 `run_server`
@@ -48,6 +53,11 @@ Tauri v2 桌面壳。
   `"test_mode": false`。
 - **引擎取消必须贯穿子进程生命周期**：新增探测路径要把 `cancel` 传入启动等待、
   在途 future 和信号量等待；只停止调度下一节点不算取消。
+- **共享 mihomo `/delay` 只做初筛**：`delay_via_api` 只认 `delay>0`，不读目标
+  HTTP 状态码；严格 `204` 只在单节点 `latency_via` / `probe_udp_only_http`。
+  503/504 现在重试 5 次，`delay==0` 仍是快速失败。单次 `/delay` 失败不能直接
+  判定节点死亡，复核要用单节点独立客户端；`probe_shared_batch` 固定 64 并发，
+  不跟随传入的 `concurrency`。
 - **CI 是发布硬门禁**：`.github/workflows/ci.yml` 覆盖 core/server、前端语法、
   Python flake8、隔离 E2E、Playwright WebUI smoke、Tauri app 检查和 Gitleaks
   全历史扫描；`coverage` job 用 `cargo-llvm-cov` 检查 core 行覆盖率 ≥90%、core +
