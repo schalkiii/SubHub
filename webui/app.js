@@ -44,6 +44,38 @@ const api = async (path, opts) => {
   return ct.includes("application/json") ? res.json() : res.text();
 };
 
+// 只读轮询接口的条件请求缓存：服务端返回 ETag 后，下次带 If-None-Match；
+// 304 时直接复用上次解析好的数据，不再下载/解析整份 JSON。
+// 只用于 GET 轮询，写操作后服务端会换 ETag，旧标签不会误命中。
+const _conditionalCache = new Map();
+const CONDITIONAL_CACHE_LIMIT = 32;
+const apiConditional = async (path, opts = {}) => {
+  const cached = _conditionalCache.get(path);
+  const headers = new Headers(opts.headers || {});
+  if (cached) headers.set("If-None-Match", cached.etag);
+  const res = await fetchWithAdminAuth(path, { ...opts, headers });
+  if (res.status === 304) {
+    if (cached) return cached.data;
+    throw new Error("HTTP 304 without a cached response");
+  }
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`HTTP ${res.status}: ${body}`);
+  }
+  const ct = res.headers.get("content-type") || "";
+  const data = ct.includes("application/json") ? await res.json() : await res.text();
+  const etag = res.headers.get("ETag");
+  if (etag) {
+    if (_conditionalCache.size >= CONDITIONAL_CACHE_LIMIT) {
+      _conditionalCache.delete(_conditionalCache.keys().next().value);
+    }
+    _conditionalCache.set(path, { etag, data });
+  } else {
+    _conditionalCache.delete(path);
+  }
+  return data;
+};
+
 const postJson = (path, body) =>
   api(path, {
     method: "POST",
@@ -380,7 +412,7 @@ function ensureDonutTooltip() {
 async function loadDashboard() {
   let d;
   try {
-    d = await api("/api/dashboard");
+    d = await apiConditional("/api/dashboard");
   } catch (e) {
     // Dashboard summary failed (server error / non-JSON). Don't let that
     // break the whole tab: show an error card and still load the subscription
@@ -1210,7 +1242,7 @@ async function loadNodes(page) {
   params.set("page_size", _pageSize);
   let resp;
   try {
-    resp = await api("/api/proxies?" + params.toString());
+    resp = await apiConditional("/api/proxies?" + params.toString());
   } catch (err) {
     // Surface the failure in the table itself instead of leaving a silently
     // blank list (which reads as "you have no nodes").

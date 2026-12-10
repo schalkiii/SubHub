@@ -48,11 +48,16 @@ def record_page_error(error, errors):
     errors.append(f"pageerror: {error}")
 
 
-def record_request(request, errors):
+def record_request(request, errors, conditional):
     path = urllib.parse.urlsplit(request.url).path
     if path.startswith("/api/"):
         if request.headers.get("x-subhub-request") != "1":
             errors.append(f"missing X-SubHub-Request: {request.url}")
+        if (
+            path in {"/api/dashboard", "/api/proxies"}
+            and request.headers.get("if-none-match")
+        ):
+            conditional.append(path)
 
 
 def open_view(page, view, heading):
@@ -66,7 +71,7 @@ def open_view(page, view, heading):
     expect(panel.locator("h1")).to_have_text(heading)
 
 
-def run_smoke(errors):
+def run_smoke(errors, conditional):
     browser_path = os.environ.get("SUBHUB_TEST_BROWSER") or None
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
@@ -82,7 +87,8 @@ def run_smoke(errors):
                 "pageerror", lambda error: record_page_error(error, errors)
             )
             page.on(
-                "request", lambda request: record_request(request, errors)
+                "request",
+                lambda request: record_request(request, errors, conditional),
             )
             with page.expect_response(
                 lambda response: response.url == f"{BASE}/api/settings"
@@ -109,6 +115,13 @@ def run_smoke(errors):
             expect(page.locator("#github-save-result")).to_have_text(
                 token_status
             )
+
+            # 第二轮轮询必须带 If-None-Match；服务端返回 304 后页面仍要正常。
+            page.evaluate("Promise.all([loadDashboard(), loadNodes()])")
+            page.wait_for_timeout(800)
+            assert conditional, (
+                "WebUI did not send If-None-Match for dashboard/proxies"
+            )
         finally:
             browser.close()
 
@@ -116,15 +129,16 @@ def run_smoke(errors):
 def main():
     check_test_server()
     errors = []
+    conditional = []
     try:
-        run_smoke(errors)
+        run_smoke(errors, conditional)
     except Exception:
         if errors:
             print("\n".join(errors), file=sys.stderr)
         raise
     if errors:
         raise AssertionError("\n".join(errors))
-    print("WEBUI SMOKE PASSED")
+    print(f"WEBUI SMOKE PASSED (conditional requests: {len(conditional)})")
 
 
 if __name__ == "__main__":

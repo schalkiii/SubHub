@@ -371,11 +371,13 @@ Releases：<https://github.com/schalkiii/SubHub/releases>。`v0.2.0`
   `outbound_country` / `unlock` / `download_speed_bps` / `region` / `sub_id` /
   `sub_name` —— `region` 为**有效地区**（优先实测出口
   `outbound_country`，回退名称推断，与列表列/筛选/地区分布同口径）；`sub_id`/`sub_name`
-  标明节点归属的订阅来源，供「按订阅分组」视图使用）
+  标明节点归属的订阅来源，供「按订阅分组」视图使用；响应带 ETag，客户端
+  用 `If-None-Match` 复用未变化的列表，命中返回空正文 304）
 - **POST**；路径：`/api/proxies/delete`；说明：**删除单个节点**（body:
   `{"sub_id":"...","fingerprint":"..."}`）：从指定订阅中剔除某一个节点，不影响其余节点与订阅本身
 - **GET**；路径：`/api/dashboard`；说明：仪表盘统计（总数 / 订阅数 / 可用·不可用·未测 / 平均·最佳延迟 / 按类型 /
-  按地区 / 每订阅）
+  按地区 / 每订阅）；响应带 ETag，`If-None-Match` 命中时返回空正文 304，
+  趋势采样仍继续
 - **GET**；路径：`/api/trends`；说明：**趋势数据**（Resin 风格）：滚动窗口内的
   `TrendPoint` 快照序列（总/可用/未测节点 + 平均延迟），供趋势图使用
 - **POST**；路径：`/api/export`；说明：合并并导出（body:
@@ -394,7 +396,8 @@ Releases：<https://github.com/schalkiii/SubHub/releases>。`v0.2.0`
   `?sort=latency&desc=1&rename_pat=.*HK-(.*)&rename_rep=HK-$1&q=关键词&region=HK&type=ss`，返回**纯文本订阅内容**（clash
   类为
   `text/plain`、v2ray/sing-box 为
-  `application/json`），无 JSON 包装、无需鉴权。把这个网址直接填进 mihomo /
+  `application/json`），无 JSON 包装、无需鉴权。响应带 ETag，客户端带
+  `If-None-Match` 轮询且内容未变时返回 304 空正文。把这个网址直接填进 mihomo /
   clash / v2rayN /
   sing-box 的「订阅」即可常驻拉取（详见下文「本地订阅地址」一节）
 - **GET**；路径：`/api/speedtest`；说明：手动测速，返回

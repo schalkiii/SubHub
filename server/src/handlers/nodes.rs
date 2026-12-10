@@ -1,5 +1,6 @@
 //! 节点视图相关 handler：节点列表（分页 / 排序 / 过滤）、仪表盘汇总、健康趋势，
 //! 以及节点出口地区（geo）探测。
+use super::{etag_matches, json_bytes_with_etag, not_modified};
 use crate::*;
 use crate::{
     apply_mode, engine_bin_of, flatten_dedup, flatten_dedup_refs, now_ms, parse_desc,
@@ -8,7 +9,7 @@ use crate::{
 use axum::{
     body::Bytes,
     extract::{Query, State},
-    http::header,
+    http::HeaderMap,
     response::{IntoResponse, Response},
     Json,
 };
@@ -161,9 +162,24 @@ pub(crate) fn page_bounds(total: usize, page: usize, page_size: usize) -> (usize
     (start.min(total), end)
 }
 
-/// 已经序列化好的 JSON 直接作为响应体，避免缓存命中时再 clone 一遍 Value 树。
-fn json_bytes(body: Bytes) -> Response {
-    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+/// 列表 ETag：只要数据版本或查询参数变化就换标签。列表缓存和实时计算
+/// 用同一个标签，避免“缓存命中返回一个 ETag、冷路径返回另一个”。
+fn list_etag(version: u64, q: &ListQuery) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "proxies".hash(&mut hasher);
+    version.hash(&mut hasher);
+    q.hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
+}
+
+/// 仪表盘 ETag：汇总只依赖数据版本，不看查询参数。
+fn dashboard_etag(version: u64) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "dashboard".hash(&mut hasher);
+    version.hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
 }
 
 /// Rebuild the per-node search/region index once per `data_version`, then reuse
@@ -207,7 +223,17 @@ pub(crate) async fn list_proxies(
     State(state): State<AppState>,
 
     Query(q): Query<ListQuery>,
+
+    headers: HeaderMap,
 ) -> Response {
+    let version = state
+        .data_version
+        .load(std::sync::atomic::Ordering::Acquire);
+    let etag = list_etag(version, &q);
+    if etag_matches(&headers, &etag) {
+        return not_modified(&etag);
+    }
+
     // 关键字的小写形态只算一次：旧写法在每个节点上重新 `to_lowercase` 一遍
     // 用户输入的关键词（几千节点即几千次多余分配）。
     let needle = q.q.as_ref().map(|s| {
@@ -222,12 +248,9 @@ pub(crate) async fn list_proxies(
     //
     // WebUI 轮询同一页时（数据版本没变、查询参数没变）直接复用上次结果，
     // 省掉整库扫描、地区计算和排序。
-    let version = state
-        .data_version
-        .load(std::sync::atomic::Ordering::Acquire);
     if let Some(cached) = state.list_cache.lock_ok().as_ref() {
         if cached.version == version && cached.query == q {
-            return json_bytes(cached.body.clone());
+            return json_bytes_with_etag(cached.body.clone(), &etag);
         }
     }
 
@@ -418,7 +441,7 @@ pub(crate) async fn list_proxies(
         body: body.clone(),
     });
 
-    json_bytes(body)
+    json_bytes_with_etag(body, &etag)
 }
 
 /// Aggregated dashboard numbers for one snapshot of nodes.
@@ -562,10 +585,11 @@ pub(crate) fn record_trend(state: &AppState, resp: &DashboardResp) {
     }
 }
 
-pub(crate) async fn dashboard(State(state): State<AppState>) -> Json<DashboardResp> {
+pub(crate) async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let version = state
         .data_version
         .load(std::sync::atomic::Ordering::Acquire);
+    let etag = dashboard_etag(version);
 
     // 仪表盘是 WebUI 轮询最频繁的接口。数据版本没变时直接复用上次汇总，
     // 避免对几千个节点重复去重、算地区分布和健康统计。
@@ -575,9 +599,26 @@ pub(crate) async fn dashboard(State(state): State<AppState>) -> Json<DashboardRe
         .as_ref()
         .filter(|(cached_version, _)| *cached_version == version)
         .map(|(_, resp)| resp.clone());
+    if etag_matches(&headers, &etag) {
+        // 304 也要采样趋势；趋势是时间序列，不是响应体的副作用。
+        if let Some(resp) = cached.as_ref() {
+            record_trend(&state, resp);
+        }
+        return not_modified(&etag);
+    }
     if let Some(resp) = cached {
         record_trend(&state, &resp);
-        return Json(resp);
+        let body = match serde_json::to_vec(&resp) {
+            Ok(body) => Bytes::from(body),
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("仪表盘序列化失败: {error}"),
+                )
+                    .into_response();
+            }
+        };
+        return json_bytes_with_etag(body, &etag);
     }
 
     let guard = state.store.lock_ok();
@@ -628,7 +669,17 @@ pub(crate) async fn dashboard(State(state): State<AppState>) -> Json<DashboardRe
 
     *state.dashboard_cache.lock_ok() = Some((version, resp.clone()));
 
-    Json(resp)
+    let body = match serde_json::to_vec(&resp) {
+        Ok(body) => Bytes::from(body),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("仪表盘序列化失败: {error}"),
+            )
+                .into_response();
+        }
+    };
+    json_bytes_with_etag(body, &etag)
 }
 
 /// Trend history (rolling window of dashboard snapshots).
@@ -640,10 +691,11 @@ pub(crate) async fn trends(State(state): State<AppState>) -> Json<Vec<TrendPoint
 
 #[cfg(test)]
 mod tests {
-    use super::{dashboard_stats, list_proxies, page_bounds};
+    use super::{dashboard, dashboard_stats, list_proxies, page_bounds};
     use crate::api::ListQuery;
     use crate::{test_state, LockExt};
     use axum::extract::{Query, State};
+    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
     use subhub_core::{ProxyType, Subscription};
 
     async fn response_json(resp: axum::response::Response) -> serde_json::Value {
@@ -729,17 +781,30 @@ mod tests {
             desc: desc.map(str::to_string),
         };
 
-        let by_name =
-            response_json(list_proxies(State(state.clone()), Query(query("name", None))).await)
-                .await;
+        let by_name = response_json(
+            list_proxies(
+                State(state.clone()),
+                Query(query("name", None)),
+                HeaderMap::new(),
+            )
+            .await,
+        )
+        .await;
         assert_eq!(by_name["total"], 2);
         assert_eq!(by_name["items"][0]["name"], "a-slow");
         assert_eq!(by_name["items"][0]["score"].as_f64(), Some(expected_slow));
         assert_eq!(by_name["items"][1]["name"], "z-fast");
         assert_eq!(by_name["items"][1]["score"].as_f64(), Some(expected_fast));
 
-        let by_score =
-            response_json(list_proxies(State(state), Query(query("score", Some("1")))).await).await;
+        let by_score = response_json(
+            list_proxies(
+                State(state),
+                Query(query("score", Some("1"))),
+                HeaderMap::new(),
+            )
+            .await,
+        )
+        .await;
         assert_eq!(by_score["items"][0]["name"], "z-fast");
         assert_eq!(by_score["items"][0]["score"].as_f64(), Some(expected_fast));
         assert_eq!(by_score["items"][1]["name"], "a-slow");
@@ -768,7 +833,10 @@ mod tests {
         };
 
         // 默认按名字排序：地区留到输出当前页时才补算，但结果必须完整。
-        let all = response_json(list_proxies(State(state.clone()), Query(query(None))).await).await;
+        let all = response_json(
+            list_proxies(State(state.clone()), Query(query(None)), HeaderMap::new()).await,
+        )
+        .await;
         assert_eq!(all["total"], 2);
         assert_eq!(all["items"][0]["name"], "美国-01");
         assert_eq!(all["items"][0]["region"], "US");
@@ -776,7 +844,10 @@ mod tests {
         assert_eq!(all["items"][1]["region"], "HK");
 
         // 地区筛选仍必须对全部节点生效。
-        let hk = response_json(list_proxies(State(state), Query(query(Some("hk")))).await).await;
+        let hk = response_json(
+            list_proxies(State(state), Query(query(Some("hk"))), HeaderMap::new()).await,
+        )
+        .await;
         assert_eq!(hk["total"], 1);
         assert_eq!(hk["items"][0]["name"], "香港-01");
         assert_eq!(hk["items"][0]["region"], "HK");
@@ -798,7 +869,10 @@ mod tests {
         };
 
         // First search builds the index at the initial data version.
-        let before = response_json(list_proxies(State(state.clone()), Query(query())).await).await;
+        let before = response_json(
+            list_proxies(State(state.clone()), Query(query()), HeaderMap::new()).await,
+        )
+        .await;
         assert_eq!(before["total"], 0);
 
         // Mutating the store without bumping the version would legitimately
@@ -809,8 +883,103 @@ mod tests {
             .push(node("beta", "2.2.2.2"));
         crate::persist_all(&state).unwrap();
 
-        let after = response_json(list_proxies(State(state), Query(query())).await).await;
+        let after =
+            response_json(list_proxies(State(state), Query(query()), HeaderMap::new()).await).await;
         assert_eq!(after["total"], 1);
         assert_eq!(after["items"][0]["name"], "beta");
+    }
+
+    #[tokio::test]
+    async fn list_and_dashboard_return_304_for_matching_etags() {
+        let state = test_state();
+        state.store.lock_ok()[0] =
+            Subscription::new("s".into(), "pasted".into(), vec![node("etag", "1.1.1.1")]);
+        let list_query = ListQuery {
+            r#type: None,
+            region: None,
+            q: None,
+            page: Some(1),
+            page_size: Some(50),
+            sort: None,
+            desc: None,
+        };
+
+        let first = list_proxies(
+            State(state.clone()),
+            Query(list_query.clone()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let list_etag = first
+            .headers()
+            .get(header::ETAG)
+            .expect("list 200 must carry ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let mut conditional = HeaderMap::new();
+        conditional.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&format!("W/{list_etag}")).unwrap(),
+        );
+        let second = list_proxies(State(state.clone()), Query(list_query), conditional).await;
+        assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            axum::body::to_bytes(second.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .len(),
+            0,
+            "304 must not carry a body"
+        );
+
+        let first_dash = dashboard(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(first_dash.status(), StatusCode::OK);
+        let dash_etag = first_dash
+            .headers()
+            .get(header::ETAG)
+            .expect("dashboard 200 must carry ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut conditional = HeaderMap::new();
+        conditional.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&dash_etag).unwrap(),
+        );
+        let second_dash = dashboard(State(state.clone()), conditional).await;
+        assert_eq!(second_dash.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            axum::body::to_bytes(second_dash.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .len(),
+            0,
+            "304 must not carry a body"
+        );
+
+        // 数据版本变化后旧 ETag 必须失效，不能继续返回 304。
+        state.store.lock_ok()[0]
+            .proxies
+            .push(node("etag-2", "2.2.2.2"));
+        crate::persist_all(&state).unwrap();
+        let mut stale = HeaderMap::new();
+        stale.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&dash_etag).unwrap(),
+        );
+        let changed = dashboard(State(state), stale).await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_ne!(
+            changed
+                .headers()
+                .get(header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            dash_etag.as_str()
+        );
     }
 }

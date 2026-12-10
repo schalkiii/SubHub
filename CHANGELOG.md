@@ -43,6 +43,13 @@
   `build_router`，生产启动与 HTTP 测试共用同一份路由；新增只读路由、
   设置写入、未知 ID 变更、空批量导入测试。
 
+### Performance
+
+- **只读 API 条件请求**：`/api/proxies` 的 ETag 由 `data_version` 与完整
+  `ListQuery` 生成，`/api/dashboard` 的 ETag 只看 `data_version`；WebUI
+  的仪表盘和节点轮询改走条件请求，304 直接复用已解析数据，服务端 304
+  正文为空。E2E 与 Playwright 都验证了真实 `If-None-Match` 链路。
+
 ### Fixed
 
 - **导出安全**：节点名里的控制字符替换为空格；凭据 / 传输字段含控制

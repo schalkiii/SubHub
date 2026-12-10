@@ -67,7 +67,7 @@ pub struct ExportReq {
     pub top_n: Option<u64>,
 }
 
-#[derive(Deserialize, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Clone, PartialEq, Eq, Hash)]
 
 pub struct ListQuery {
     pub r#type: Option<String>,

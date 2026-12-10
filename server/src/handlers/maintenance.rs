@@ -236,21 +236,8 @@ pub(crate) async fn sub_export(
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
     let etag = sub_etag(&state, &q);
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value.split(',').any(|part| {
-                let part = part.trim();
-                part == "*" || part.strip_prefix("W/").unwrap_or(part) == etag.as_str()
-            })
-        })
-    {
-        return Ok((
-            StatusCode::NOT_MODIFIED,
-            [(header::ETAG, HeaderValue::from_str(&etag).unwrap())],
-        )
-            .into_response());
+    if super::etag_matches(&headers, &etag) {
+        return Ok(super::not_modified(&etag));
     }
 
     let (content, ct) = build_sub_content(&state, &q)?;

@@ -64,6 +64,11 @@ Tauri v2 桌面壳。
   `persist_all()` 把版本号加一；不要只改内存不落库，否则列表/仪表盘/`/sub`
   会一直返回旧快照。设置变更不改 `data_version`，所以 `/sub` 的 ETag 还要把
   全局 `top_n` 和查询参数算进去，避免改 Top-N 后客户端仍收到旧 304。
+- **只读 JSON 也要条件请求**：`/api/proxies` 的 ETag 由 `data_version` +
+  完整 `ListQuery` 生成，`/api/dashboard` 的 ETag 只看 `data_version`。
+  WebUI 的仪表盘和节点轮询必须走 `apiConditional()` 并带
+  `If-None-Match`，只加服务端响应头、不发条件请求等于没优化。304 正文
+  必须为空，同时接受 `W/` 弱标签和 `*`；仪表盘 304 仍要采样趋势。
 - **缓存正文用 `Bytes`**：`/sub` 文本约 200KB、节点列表约 64KB，命中时
   `Bytes::clone` 只增加引用计数；不要改回 `String` / `Vec<u8>` 整块复制。
 - **SQLite 短连接关闭时不要强制 checkpoint**：`Db::open` 和 `Db::connect`

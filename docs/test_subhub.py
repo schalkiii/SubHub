@@ -312,6 +312,20 @@ def main():
     assert "subscriptions" in d and d["subscriptions"] >= 2
     assert "available" in d and "untested" in d
 
+    print("== read API ETag conditional GET ==")
+    for path in ("/api/dashboard", "/api/proxies?page=1&page_size=2"):
+        request = urllib.request.Request(BASE + path, headers=REQUEST_HEADERS)
+        with OPENER.open(request, timeout=10) as response:
+            assert response.status == 200
+            etag = response.headers.get("ETag")
+            assert etag, f"200 {path} must carry ETag"
+            assert response.read(), f"first {path} must have a body"
+        for candidate in (etag, "*"):
+            status, body = conditional_get(path, candidate)
+            assert status == 304, (path, candidate, status)
+            assert body == b"", (path, candidate, len(body))
+    print("  ✅ dashboard/proxies ETag and * return empty 304")
+
     print("== list proxies (paginated) ==")
     resp = call("/api/proxies")
     pl = resp["items"]
