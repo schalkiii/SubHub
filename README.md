@@ -265,9 +265,9 @@ cargo run -p subhub-app
 
 ### 打包分发
 
-Windows 上构建前先退出 `subhub-app.exe`，否则 exe 被占用会导致链接失败。构建后从
-`target/release` 目录启动，确保 SQLite 读到真实的
-`target/release/data/subhub.db`，而不是项目根目录的空库。
+Windows 上构建前先退出 `subhub-app.exe`，否则 exe 被占用会导致链接失败。源码调试可以从
+`target/release` 目录启动，读 `target/release/data/subhub.db`；本机实际部署版放在
+`dist\subhub-app.exe`，必须从 `dist` 启动，读 `dist\data\subhub.db`。两个目录的数据库不是同一份，不要混用。
 
 ```bash
 # 调试二进制（cargo，无安装包）
