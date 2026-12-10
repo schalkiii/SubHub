@@ -258,6 +258,7 @@ pub(crate) async fn sub_export(
 fn sub_etag(state: &AppState, q: &SubQuery) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state.etag_epoch.hash(&mut hasher);
     state
         .data_version
         .load(std::sync::atomic::Ordering::Acquire)

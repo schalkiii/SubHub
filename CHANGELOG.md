@@ -45,10 +45,12 @@
 
 ### Performance
 
-- **只读 API 条件请求**：`/api/proxies` 的 ETag 由 `data_version` 与完整
-  `ListQuery` 生成，`/api/dashboard` 的 ETag 只看 `data_version`；WebUI
-  的仪表盘和节点轮询改走条件请求，304 直接复用已解析数据，服务端 304
-  正文为空。E2E 与 Playwright 都验证了真实 `If-None-Match` 链路。
+- **只读 API 条件请求**：`/api/proxies` 的 ETag 由 `data_version`、
+  进程级 `etag_epoch` 与完整 `ListQuery` 生成，`/api/dashboard` 看
+  `data_version` + `etag_epoch`；WebUI 的仪表盘和节点轮询改走条件请求，
+  304 直接复用已解析数据，服务端 304 正文为空。`etag_epoch` 每个进程
+  启动时换一次，重启后旧标签不会命中。E2E 与 Playwright 都验证了真实
+  `If-None-Match` 链路。
 
 ### Fixed
 

@@ -256,6 +256,15 @@ pub(crate) struct NodeIndex {
     pub(crate) nodes: Vec<Vec<NodeMeta>>,
 }
 
+/// 每个进程生成一次 ETag 盐；时间 + 进程号足够避免重启后旧标签命中。
+fn new_etag_epoch() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (nanos as u64) ^ ((nanos >> 64) as u64).rotate_left(17) ^ u64::from(std::process::id())
+}
+
 #[derive(Clone)]
 
 pub struct AppState {
@@ -264,6 +273,10 @@ pub struct AppState {
     /// 内存数据的单调版本号：任何写库动作都会 +1。只读接口的缓存用它判断
     /// 是否可以复用上一次结果；没有版本号时只能靠 TTL，改了数据还会返回旧值。
     pub data_version: Arc<AtomicU64>,
+
+    /// 进程级 ETag 盐：重启后必须换标签，否则版本号从 0 重新开始，旧进程
+    /// 发出的 ETag 可能和新进程的第一个响应撞上，客户端会收到没有正文的 304。
+    pub etag_epoch: u64,
 
     /// `/sub` 最近一次成功构建的结果。订阅客户端通常反复拉同一个 URL，
     /// 命中时直接返回文本，省掉整库去重、地区修正和 YAML 序列化。
@@ -1494,6 +1507,7 @@ pub async fn run_server() -> bool {
         history: Arc::new(Mutex::new(VecDeque::new())),
 
         data_version: Arc::new(AtomicU64::new(0)),
+        etag_epoch: new_etag_epoch(),
         sub_cache: Arc::new(Mutex::new(None)),
         dashboard_cache: Arc::new(Mutex::new(None)),
         list_cache: Arc::new(Mutex::new(None)),
@@ -1751,6 +1765,7 @@ pub(crate) fn test_state() -> AppState {
         )])),
         history: Arc::new(Mutex::new(VecDeque::new())),
         data_version: Arc::new(AtomicU64::new(0)),
+        etag_epoch: new_etag_epoch(),
         sub_cache: Arc::new(Mutex::new(None)),
         dashboard_cache: Arc::new(Mutex::new(None)),
         list_cache: Arc::new(Mutex::new(None)),

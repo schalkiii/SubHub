@@ -164,20 +164,22 @@ pub(crate) fn page_bounds(total: usize, page: usize, page_size: usize) -> (usize
 
 /// 列表 ETag：只要数据版本或查询参数变化就换标签。列表缓存和实时计算
 /// 用同一个标签，避免“缓存命中返回一个 ETag、冷路径返回另一个”。
-fn list_etag(version: u64, q: &ListQuery) -> String {
+fn list_etag(version: u64, epoch: u64, q: &ListQuery) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     "proxies".hash(&mut hasher);
+    epoch.hash(&mut hasher);
     version.hash(&mut hasher);
     q.hash(&mut hasher);
     format!("\"{:016x}\"", hasher.finish())
 }
 
 /// 仪表盘 ETag：汇总只依赖数据版本，不看查询参数。
-fn dashboard_etag(version: u64) -> String {
+fn dashboard_etag(version: u64, epoch: u64) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     "dashboard".hash(&mut hasher);
+    epoch.hash(&mut hasher);
     version.hash(&mut hasher);
     format!("\"{:016x}\"", hasher.finish())
 }
@@ -229,7 +231,7 @@ pub(crate) async fn list_proxies(
     let version = state
         .data_version
         .load(std::sync::atomic::Ordering::Acquire);
-    let etag = list_etag(version, &q);
+    let etag = list_etag(version, state.etag_epoch, &q);
     if etag_matches(&headers, &etag) {
         return not_modified(&etag);
     }
@@ -589,7 +591,7 @@ pub(crate) async fn dashboard(State(state): State<AppState>, headers: HeaderMap)
     let version = state
         .data_version
         .load(std::sync::atomic::Ordering::Acquire);
-    let etag = dashboard_etag(version);
+    let etag = dashboard_etag(version, state.etag_epoch);
 
     // 仪表盘是 WebUI 轮询最频繁的接口。数据版本没变时直接复用上次汇总，
     // 避免对几千个节点重复去重、算地区分布和健康统计。
@@ -970,16 +972,36 @@ mod tests {
             header::IF_NONE_MATCH,
             HeaderValue::from_str(&dash_etag).unwrap(),
         );
-        let changed = dashboard(State(state), stale).await;
+        let changed = dashboard(State(state.clone()), stale).await;
         assert_eq!(changed.status(), StatusCode::OK);
+        let changed_etag = changed
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(changed_etag, dash_etag);
+
+        // 模拟进程重启：数据版本还是同一个 0/1，但 ETag 盐必须换，
+        // 否则客户端拿旧标签会收到没有正文的 304。
+        let mut restarted = state;
+        restarted.etag_epoch = restarted.etag_epoch.wrapping_add(1);
+        let mut stale_after_restart = HeaderMap::new();
+        stale_after_restart.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&changed_etag).unwrap(),
+        );
+        let after_restart = dashboard(State(restarted), stale_after_restart).await;
+        assert_eq!(after_restart.status(), StatusCode::OK);
         assert_ne!(
-            changed
+            after_restart
                 .headers()
                 .get(header::ETAG)
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            dash_etag.as_str()
+            changed_etag
         );
     }
 }
