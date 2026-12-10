@@ -118,7 +118,7 @@ pub struct ProxiesResp {
 /// Query params for the direct-pull local subscription URL (`GET /sub`).
 /// Lets a proxy client (mihomo/clash/etc.) subscribe to the merged output and
 /// optionally encode a small transform pipeline via the URL itself.
-#[derive(Deserialize, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Clone, PartialEq, Eq, Hash)]
 
 pub struct SubQuery {
     pub format: Option<String>,

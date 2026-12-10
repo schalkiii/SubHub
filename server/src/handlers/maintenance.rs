@@ -5,8 +5,10 @@ use crate::{
     flatten_dedup_export, now_ms, persist_all, resolve_top_n, transform_from_sub_query, LockExt,
 };
 use axum::{
+    body::Bytes,
     extract::{Query, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use subhub_core::{apply_transform, export_str, region_fixup_for_export};
@@ -230,13 +232,54 @@ pub(crate) async fn sub_export(
     State(state): State<AppState>,
 
     Query(q): Query<SubQuery>,
-) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
+
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
+    let etag = sub_etag(&state, &q);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value.split(',').any(|part| {
+                let part = part.trim();
+                part == "*" || part.strip_prefix("W/").unwrap_or(part) == etag.as_str()
+            })
+        })
+    {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, HeaderValue::from_str(&etag).unwrap())],
+        )
+            .into_response());
+    }
+
     let (content, ct) = build_sub_content(&state, &q)?;
 
     Ok((
-        [(header::CONTENT_TYPE, HeaderValue::from_static(ct))],
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(ct)),
+            (header::ETAG, HeaderValue::from_str(&etag).unwrap()),
+        ],
         content,
-    ))
+    )
+        .into_response())
+}
+
+/// Conditional-GET tag for `/sub`: changes whenever the data version or any
+/// transform parameter changes. Proxy clients that poll the same URL can then
+/// get a bodyless 304 instead of re-downloading the whole subscription.
+fn sub_etag(state: &AppState, q: &SubQuery) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state
+        .data_version
+        .load(std::sync::atomic::Ordering::Acquire)
+        .hash(&mut hasher);
+    // Global Top-N changes /sub content without bumping data_version; include
+    // it so a client cannot keep a stale 304 after the setting changes.
+    (*state.top_n.lock_ok()).hash(&mut hasher);
+    q.hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
 }
 
 /// 根据订阅查询参数（格式 / 筛选 / 排序 / 重命名 / Top-N / 质量阈值）生成订阅文本
@@ -245,7 +288,7 @@ pub(crate) async fn sub_export(
 pub(crate) fn build_sub_content(
     state: &AppState,
     q: &SubQuery,
-) -> Result<(String, &'static str), (StatusCode, String)> {
+) -> Result<(Bytes, &'static str), (StatusCode, String)> {
     let only: Option<Vec<String>> = q.sub.as_ref().map(|s| {
         s.split(',')
             .map(|x| x.trim().to_string())
@@ -298,7 +341,7 @@ pub(crate) fn build_sub_content(
     // 仅改导出副本，不影响落库数据。
     region_fixup_for_export(&mut transformed);
 
-    let content = export_str(&transformed, &fmt);
+    let content = Bytes::from(export_str(&transformed, &fmt).into_bytes());
 
     // JSON-ish formats get application/json; everything else is plain text
     // (clients parse by content, not by content-type, so text/plain is safe).
@@ -365,6 +408,57 @@ mod tests {
             "有可用节点必须保留"
         );
         assert!(!guard.iter().any(|s| s.name == "enabled-dead"));
+    }
+
+    #[tokio::test]
+    async fn sub_export_returns_304_when_etag_matches() {
+        let state = test_state();
+        state.store.lock_ok()[0] = subscription_with_node("etag-node", Some(true));
+        let q: crate::SubQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+
+        let first = super::sub_export(
+            axum::extract::State(state.clone()),
+            axum::extract::Query(q.clone()),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.status(), axum::http::StatusCode::OK);
+        let etag = first
+            .headers()
+            .get(axum::http::header::ETAG)
+            .expect("200 must carry an ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::IF_NONE_MATCH,
+            axum::http::HeaderValue::from_str(&etag).unwrap(),
+        );
+        let second = super::sub_export(
+            axum::extract::State(state),
+            axum::extract::Query(q),
+            headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.status(), axum::http::StatusCode::NOT_MODIFIED);
+        let body = axum::body::to_bytes(second.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body.is_empty(), "304 必须无正文");
+    }
+
+    #[test]
+    fn sub_etag_tracks_global_top_n() {
+        let state = test_state();
+        let q: crate::SubQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+        let before = super::sub_etag(&state, &q);
+        *state.top_n.lock_ok() = 1;
+        let after = super::sub_etag(&state, &q);
+        assert_ne!(before, after, "改全局 Top-N 后必须换 ETag");
     }
 
     #[test]

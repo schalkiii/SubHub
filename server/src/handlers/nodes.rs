@@ -6,6 +6,7 @@ use crate::{
     sub_to_summary, LockExt,
 };
 use axum::{
+    body::Bytes,
     extract::{Query, State},
     http::header,
     response::{IntoResponse, Response},
@@ -161,7 +162,7 @@ pub(crate) fn page_bounds(total: usize, page: usize, page_size: usize) -> (usize
 }
 
 /// 已经序列化好的 JSON 直接作为响应体，避免缓存命中时再 clone 一遍 Value 树。
-fn json_bytes(body: Vec<u8>) -> Response {
+fn json_bytes(body: Bytes) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
@@ -401,7 +402,7 @@ pub(crate) async fn list_proxies(
     drop(guard);
 
     let body = match serde_json::to_vec(&resp) {
-        Ok(body) => body,
+        Ok(body) => Bytes::from(body),
         Err(error) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,

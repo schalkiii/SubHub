@@ -112,7 +112,7 @@ pub(crate) async fn gist_upload(
     let mut files = serde_json::Map::new();
     files.insert(
         file_name.to_string(),
-        serde_json::json!({ "content": content }),
+        serde_json::json!({ "content": String::from_utf8_lossy(&content) }),
     );
     let body = serde_json::json!({
         "description": "SubHub subscription",

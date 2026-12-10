@@ -902,7 +902,7 @@ fn sub_content_cache_invalidates_after_writes() {
 
     let q: super::SubQuery = serde_json::from_value(serde_json::json!({})).unwrap();
     let (first, _) = super::build_sub_content(&state, &q).unwrap();
-    assert!(first.contains("cache-a"));
+    assert!(String::from_utf8_lossy(&first).contains("cache-a"));
 
     // 命中缓存时不应该看到新节点，直到数据版本被写操作推进。
     let (cached, _) = super::build_sub_content(&state, &q).unwrap();
@@ -916,6 +916,7 @@ fn sub_content_cache_invalidates_after_writes() {
     super::persist_all(&state).unwrap();
 
     let (after, _) = super::build_sub_content(&state, &q).unwrap();
+    let after = String::from_utf8_lossy(&after);
     assert!(after.contains("cache-a"));
     assert!(after.contains("cache-b"), "写操作后必须重新构建订阅内容");
 }

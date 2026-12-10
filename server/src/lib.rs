@@ -224,7 +224,9 @@ pub struct SubCacheEntry {
     pub(crate) version: u64,
     pub(crate) query: SubQuery,
     pub(crate) top_n: Option<u64>,
-    pub(crate) content: String,
+    /// `Bytes` 让缓存命中的 clone 只增加引用计数；旧的 `String` 每次命中
+    /// 都要把整份订阅文本（本地数据约 200KB）复制一遍。
+    pub(crate) content: axum::body::Bytes,
     pub(crate) content_type: &'static str,
 }
 
@@ -233,7 +235,9 @@ pub struct SubCacheEntry {
 pub struct ListCacheEntry {
     pub(crate) version: u64,
     pub(crate) query: ListQuery,
-    pub(crate) body: Vec<u8>,
+    /// 最终响应字节；`Bytes` 让命中缓存时的 clone 只增加引用计数，不再
+    /// 复制整页 JSON（本地数据约 64KB）。
+    pub(crate) body: axum::body::Bytes,
 }
 
 /// 每个节点在筛选/搜索时反复用到的派生字段。地区识别要对每个节点扫一遍
