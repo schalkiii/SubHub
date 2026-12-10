@@ -165,6 +165,43 @@ fn json_bytes(body: Vec<u8>) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
+/// Rebuild the per-node search/region index once per `data_version`, then reuse
+/// it across as many page/search/filter requests as the data stays unchanged.
+/// Region detection and lowercasing were the dominant cost of the cold search
+/// path: every request scanned and allocated for all ~6.5k nodes.
+fn node_index_for(
+    state: &AppState,
+    version: u64,
+    store: &[subhub_core::Subscription],
+) -> std::sync::Arc<NodeIndex> {
+    let mut cache = state.node_index.lock_ok();
+    if let Some(index) = cache.as_ref() {
+        if index.version == version {
+            return std::sync::Arc::clone(index);
+        }
+    }
+    let nodes = store
+        .iter()
+        .map(|sub| {
+            sub.proxies
+                .iter()
+                .map(|p| {
+                    let region = p.effective_region_code();
+                    NodeMeta {
+                        region_lower: region.to_lowercase(),
+                        region: region.into_owned(),
+                        name_lower: p.name.to_lowercase(),
+                        server_lower: p.server.to_lowercase(),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let index = std::sync::Arc::new(NodeIndex { version, nodes });
+    *cache = Some(std::sync::Arc::clone(&index));
+    index
+}
+
 pub(crate) async fn list_proxies(
     State(state): State<AppState>,
 
@@ -214,17 +251,22 @@ pub(crate) async fn list_proxies(
 
     let guard = state.store.lock_ok();
 
+    // 关键词/地区筛选需要每个节点的派生字段；按 data_version 缓存一份，
+    // 同一批数据上翻页、改关键词都不再重复识别地区和小写化。
+    let index = need_all_regions.then(|| node_index_for(&state, version, &guard));
+
     let mut rows: Vec<Row> = Vec::new();
 
-    for sub in guard.iter() {
-        for p in &sub.proxies {
+    for (sub_idx, sub) in guard.iter().enumerate() {
+        for (proxy_idx, p) in sub.proxies.iter().enumerate() {
             if let Some(t) = &q.r#type {
                 if p.type_.as_str() != t {
                     continue;
                 }
             }
 
-            let region = need_all_regions.then(|| p.effective_region_code());
+            let meta = index.as_ref().map(|index| &index.nodes[sub_idx][proxy_idx]);
+            let region = meta.map(|meta| std::borrow::Cow::Borrowed(meta.region.as_str()));
 
             if let Some(r) = &q.region {
                 // 与节点列表「地区」列一致：优先实测出口地区，回退名字猜测
@@ -237,12 +279,11 @@ pub(crate) async fn list_proxies(
             if let Some(s) = &needle {
                 // Quick keyword search across the most useful node fields:
                 // name, server/host, region, and type. Case-insensitive.
-                let matched = p.name.to_lowercase().contains(s)
-                    || p.server.to_lowercase().contains(s)
-                    || region
-                        .as_ref()
-                        .is_some_and(|r| r.to_lowercase().contains(s))
-                    || p.type_.as_str().contains(s);
+                let matched = meta.is_some_and(|meta| {
+                    meta.name_lower.contains(s)
+                        || meta.server_lower.contains(s)
+                        || meta.region_lower.contains(s)
+                }) || p.type_.as_str().contains(s);
 
                 if !matched {
                     continue;
@@ -738,5 +779,37 @@ mod tests {
         assert_eq!(hk["total"], 1);
         assert_eq!(hk["items"][0]["name"], "香港-01");
         assert_eq!(hk["items"][0]["region"], "HK");
+    }
+
+    #[tokio::test]
+    async fn node_index_rebuilds_after_data_version_bump() {
+        let state = test_state();
+        state.store.lock_ok()[0] =
+            Subscription::new("s".into(), "pasted".into(), vec![node("alpha", "1.1.1.1")]);
+        let query = || ListQuery {
+            r#type: None,
+            region: None,
+            q: Some("beta".into()),
+            page: Some(1),
+            page_size: Some(50),
+            sort: None,
+            desc: None,
+        };
+
+        // First search builds the index at the initial data version.
+        let before = response_json(list_proxies(State(state.clone()), Query(query())).await).await;
+        assert_eq!(before["total"], 0);
+
+        // Mutating the store without bumping the version would legitimately
+        // serve the old snapshot; every write path calls persist_all, which
+        // bumps it. The next search must then rebuild rather than stay empty.
+        state.store.lock_ok()[0]
+            .proxies
+            .push(node("beta", "2.2.2.2"));
+        crate::persist_all(&state).unwrap();
+
+        let after = response_json(list_proxies(State(state), Query(query())).await).await;
+        assert_eq!(after["total"], 1);
+        assert_eq!(after["items"][0]["name"], "beta");
     }
 }

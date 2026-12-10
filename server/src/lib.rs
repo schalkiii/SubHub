@@ -236,6 +236,22 @@ pub struct ListCacheEntry {
     pub(crate) body: Vec<u8>,
 }
 
+/// 每个节点在筛选/搜索时反复用到的派生字段。地区识别要对每个节点扫一遍
+/// 名称和服务器；关键词搜索还要对两者做小写化。按数据版本缓存一份，
+/// 同一批数据上的多次搜索/地区筛选就不必重复计算和分配。
+pub(crate) struct NodeMeta {
+    pub(crate) region: String,
+    pub(crate) region_lower: String,
+    pub(crate) name_lower: String,
+    pub(crate) server_lower: String,
+}
+
+pub(crate) struct NodeIndex {
+    pub(crate) version: u64,
+    /// 与 store 的订阅/节点顺序一一对应。
+    pub(crate) nodes: Vec<Vec<NodeMeta>>,
+}
+
 #[derive(Clone)]
 
 pub struct AppState {
@@ -254,6 +270,9 @@ pub struct AppState {
 
     /// `/api/proxies` 最近一次分页结果，按 `data_version` + 查询参数失效。
     pub list_cache: Arc<Mutex<Option<ListCacheEntry>>>,
+
+    /// 节点派生字段（地区、小写名称/服务器）按 `data_version` 缓存。
+    pub(crate) node_index: Arc<Mutex<Option<Arc<NodeIndex>>>>,
 
     /// rolling history of dashboard snapshots (trend charts)
     pub history: Arc<Mutex<VecDeque<TrendPoint>>>,
@@ -1474,6 +1493,7 @@ pub async fn run_server() -> bool {
         sub_cache: Arc::new(Mutex::new(None)),
         dashboard_cache: Arc::new(Mutex::new(None)),
         list_cache: Arc::new(Mutex::new(None)),
+        node_index: Arc::new(Mutex::new(None)),
 
         db,
 
@@ -1730,6 +1750,7 @@ pub(crate) fn test_state() -> AppState {
         sub_cache: Arc::new(Mutex::new(None)),
         dashboard_cache: Arc::new(Mutex::new(None)),
         list_cache: Arc::new(Mutex::new(None)),
+        node_index: Arc::new(Mutex::new(None)),
         db: None,
         use_proxy: Arc::new(Mutex::new(false)),
         auto_refresh_sec: Arc::new(Mutex::new(0)),
