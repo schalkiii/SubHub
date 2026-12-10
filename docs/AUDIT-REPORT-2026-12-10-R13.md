@@ -44,6 +44,9 @@ qq / ios / android / random / randomized），没有 `unsafe`。真实库 933 �
   `✅ real sing-box check accepts the /sub config`。
 - 单元测试：core `182 passed / 1 ignored`，server `81 passed / 1 ignored`，
   0 失败；fmt、clippy、flake8 通过。
+- CI `48484143233`：9 个 job 全部 success；覆盖率 core `93.04%`
+  （6588/7081），server `55.79%`（3000/5377），合计 `76.96%`
+  （9588/12458），高于 90% / 70% 下限。
 - 修复版部署：`dist\subhub-app.exe`，34,137,239 字节，SHA256
   `C779439654482396044BA810F1885FB4A10DCBB5DC0217950A2D214A82BB731D`；
   桌面端 3005 健康检查 `{"status":"ok","test_mode":false}`。
