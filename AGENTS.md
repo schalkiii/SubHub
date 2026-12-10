@@ -40,6 +40,12 @@ Tauri v2 桌面壳。
 - **E2E 必须三重隔离**：`SUBHUB_TEST_ALLOW=1` + 本机 `SUBHUB_TEST_BASE` +
   服务端 `SUBHUB_TEST_MODE=1` 空库；脚本会拒绝非空库。远程管理另需
   `SUBHUB_ADMIN_TOKEN`，本机回环免登录，公开 `/sub` 始终匿名。
+- **跑完 E2E 恢复桌面端前必须清掉 `SUBHUB_*`**：同一个 PowerShell 会话里
+  设过 `SUBHUB_PORT` / `SUBHUB_DB` / `SUBHUB_TEST_MODE` 后直接
+  `Start-Process subhub-app.exe`，子进程会继承这些变量。曾出现 app 跑到
+  测试端口 3006、读测试库，3005 健康检查失败，被误判成 app 崩溃。恢复桌面端
+  要用干净环境启动，并确认 `http://127.0.0.1:3005/api/health` 返回
+  `"test_mode": false`。
 - **引擎取消必须贯穿子进程生命周期**：新增探测路径要把 `cancel` 传入启动等待、
   在途 future 和信号量等待；只停止调度下一节点不算取消。
 - **CI 是发布硬门禁**：`.github/workflows/ci.yml` 覆盖 core/server、前端语法、
@@ -104,7 +110,9 @@ Tauri v2 桌面壳。
   `obfs-min-packet-size` / `obfs-max-packet-size`，sing-box 1.14+ 是
   `obfs.min_packet_size` / `max_packet_size`；默认 512 / 1200，上限 2048。
   `max < min` 的整对丢弃，非法单值只丢该字段，不能因此丢掉节点；非 Gecko
-  混淆不得保留这两个字段。
+  混淆不得保留这两个字段。**Gecko 还要求较新的 mihomo**：1.19.31 实测
+  `-t` 通过，1.19.13 会报 `unknown obfs type: gecko`；旧客户端拒载属于版本
+  边界，不要据此把导出键改回旧写法。
 - **`bind_addr` 只接受 IP 字面量**（不带端口）；启动解析失败必须 fail-closed
   回退 `127.0.0.1` 并打印错误，不要改回 `0.0.0.0`。
 - **自动清理订阅跳过停用项**：`health.enabled == false` 的订阅不得被

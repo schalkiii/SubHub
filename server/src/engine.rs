@@ -1467,9 +1467,14 @@ mod tests {
     async fn cancellation_kills_a_real_running_engine() {
         let bin = std::env::var("SUBHUB_TEST_ENGINE_BIN").expect("real engine path");
         let kind = std::env::var("SUBHUB_ENGINE_TYPE").unwrap_or_else(|_| "sing-box".into());
+        let expected = super::parse_engine_type(&kind).unwrap();
+        // 这个用例验证的是“真实引擎进程能被取消杀掉”，mihomo 和 sing-box
+        // 都该覆盖；环境变量必须和二进制实际类型一致，避免拿 sing-box 参数
+        // 去启动 mihomo 后把启动失败误判成取消失败。
         assert_eq!(
-            super::parse_engine_type(&kind).unwrap(),
-            super::EngineKind::SingBox
+            expected,
+            super::engine_kind(&bin).unwrap(),
+            "SUBHUB_ENGINE_TYPE 与 SUBHUB_TEST_ENGINE_BIN 不匹配"
         );
         let mut proxy = subhub_core::Proxy::new(
             "cancel-fixture".into(),

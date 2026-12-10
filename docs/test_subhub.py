@@ -1,6 +1,8 @@
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -29,12 +31,19 @@ OPENER = urllib.request.build_opener(
 )  # bypass local proxy
 INITIAL_SUB_IDS = set()
 REQUEST_HEADERS = {"X-SubHub-Request": "1"}
+# 合法夹具：REALITY 公钥必须是 32 字节的 URL-safe base64，UUID 必须是
+# 标准 36 字符格式。之前用 PUBKEY / u-1 这类占位串，mihomo 会在 -t 时
+# 直接拒载，导致“字段保真”通过但真实客户端根本吃不下。
+REALITY_PUBLIC_KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+VALID_UUID = "11111111-2222-3333-4444-555555555555"
 
 # 本测试会写入并删除订阅数据，只能连接显式指定的隔离实例：
 #   SUBHUB_DB=D:/tmp/sa_test2/subhub.db SUBHUB_PORT=3006 SUBHUB_TEST_MODE=1 \
 #   ./target/release/subhub-server.exe
 #   SUBHUB_TEST_ALLOW=1 SUBHUB_TEST_BASE=http://127.0.0.1:3006 \
 #   python docs/test_subhub.py
+# 可选：再设 SUBHUB_TEST_MIHOMO_BIN=<mihomo 路径>，脚本会把 /sub 的 clash
+# 输出交给真实 mihomo -t 校验；需要支持 Gecko 的新版（1.19.31 实测通过）。
 # 导出相关断言依赖 export_filter：只有「可导出类型 + 未测或可用」的节点会出现在导出里，
 # 因此测试里用于「必须被导出」的节点都指向 BASE 对应的本机端口（可达 → available=True）。
 
@@ -78,6 +87,19 @@ def raw_status(path, headers):
             return response.status
     except urllib.error.HTTPError as error:
         return error.code
+
+
+def conditional_get(path, etag):
+    """Return (status, body) for a GET carrying If-None-Match."""
+    request = urllib.request.Request(
+        BASE + path,
+        headers={**REQUEST_HEADERS, "If-None-Match": etag},
+    )
+    try:
+        with OPENER.open(request, timeout=10) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
 
 
 def sse(path, params):
@@ -338,20 +360,45 @@ def main():
         "  ✅ GET /sub returns merged subscription text for direct client pull"
     )
 
+    print("== /sub ETag conditional GET ==")
+    request = urllib.request.Request(
+        BASE + "/sub", headers=REQUEST_HEADERS
+    )
+    with OPENER.open(request, timeout=10) as response:
+        assert response.status == 200
+        first_etag = response.headers.get("ETag")
+        first_body = response.read()
+    assert first_etag, "200 /sub must carry ETag"
+    assert first_body, "first /sub must have a body"
+    for candidate in (first_etag, f"W/{first_etag}", "*"):
+        status, body = conditional_get("/sub", candidate)
+        assert status == 304, (candidate, status)
+        assert body == b"", (candidate, len(body))
+    print("  ✅ ETag / weak ETag / star all return 304 with empty body")
+
     print("== VLESS REALITY export fidelity ==")
     # 回环地址保持未测 → 不会被 export_filter 剔除，专测序列化字段。
     reality_uri = (
-        "vless://11111111-2222-3333-4444-555555555555@127.0.0.1:3005"
-        "?security=reality&pbk=PUBKEY&sid=ab12&fp=chrome&sni=www.example.com"
-        "&type=tcp#REALITY-Test"
+        f"vless://{VALID_UUID}@127.0.0.1:3005"
+        f"?security=reality&pbk={REALITY_PUBLIC_KEY}&sid=ab12&fp=chrome"
+        "&sni=www.example.com&type=tcp#REALITY-Test"
     )
     call("/api/import", {"content": reality_uri})
     clash_all = call("/api/export", {"format": "clash-meta"})["content"]
-    assert "reality-opts" in clash_all and "public-key: PUBKEY" in clash_all
+    assert (
+        "reality-opts" in clash_all
+        and f"public-key: {REALITY_PUBLIC_KEY}" in clash_all
+    )
     sb_all = call("/api/export", {"format": "sing-box"})["content"]
-    assert '"reality"' in sb_all and '"public_key": "PUBKEY"' in sb_all
+    assert (
+        '"reality"' in sb_all
+        and f'"public_key": "{REALITY_PUBLIC_KEY}"' in sb_all
+    )
     v2_all = call("/api/export", {"format": "v2ray"})["content"]
-    assert '"realitySettings"' in v2_all and '"publicKey": "PUBKEY"' in v2_all
+    assert (
+        '"realitySettings"' in v2_all
+        and f'"publicKey": "{REALITY_PUBLIC_KEY}"' in v2_all
+    )
     print("  ✅ REALITY fields survive clash / sing-box / v2ray export")
 
     print("== 第七轮：格式识别与字段保真（导入侧） ==")
@@ -369,7 +416,7 @@ def main():
                                 "port": 3005,
                                 "users": [
                                     {
-                                        "id": "u-1",
+                                        "id": VALID_UUID,
                                         "alterId": "1",
                                         "security": "auto",
                                     }
@@ -397,7 +444,7 @@ def main():
                                 "port": "3005",
                                 "users": [
                                     {
-                                        "id": "u-2",
+                                        "id": VALID_UUID,
                                         "flow": "xtls-rprx-vision",
                                         "encryption": "none",
                                     }
@@ -410,7 +457,7 @@ def main():
                         "security": "reality",
                         "realitySettings": {
                             "serverName": "www.r.com",
-                            "publicKey": "R7PUB",
+                            "publicKey": REALITY_PUBLIC_KEY,
                             "shortId": "cd",
                             "fingerprint": "firefox",
                         },
@@ -427,10 +474,15 @@ def main():
     assert got["R7-VLESS-Reality"]["reality"] is True, (
         "realitySettings 必须标记 REALITY"
     )
-    assert got["R7-VLESS-Reality"]["reality_public_key"] == "R7PUB"
+    assert (
+        got["R7-VLESS-Reality"]["reality_public_key"] == REALITY_PUBLIC_KEY
+    )
     assert got["R7-VLESS-Reality"]["flow"] == "xtls-rprx-vision", "flow 不能丢"
     v2_after = call("/api/export", {"format": "v2ray"})["content"]
-    assert "R7PUB" in v2_after and "xtls-rprx-vision" in v2_after
+    assert (
+        REALITY_PUBLIC_KEY in v2_after
+        and "xtls-rprx-vision" in v2_after
+    )
     print("  ✅ v2ray/Xray JSON 导入 + REALITY/flow 保真（含字符串 port）")
 
     # clash YAML 字符串端口；sing-box `tls: {enabled: false}` 不得被强推 TLS
@@ -687,6 +739,32 @@ proxies:
             assert '"outbounds"' in r["content"]
         if fmt == "surge":
             assert " = " in r["content"]
+
+    # 可选的真实客户端校验：单元测试只能断言字符串，mihomo -t 才能证明
+    # 导出的键名、类型和互斥关系真的能被客户端解析。
+    mihomo = os.environ.get("SUBHUB_TEST_MIHOMO_BIN")
+    if mihomo:
+        clash_text = call("/sub?format=clash")
+        with tempfile.TemporaryDirectory(prefix="subhub-mihomo-") as td:
+            cfg_path = os.path.join(td, "config.yaml")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write(clash_text)
+            proc = subprocess.run(
+                [mihomo, "-t", "-f", cfg_path, "-d", td],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0, (
+                "mihomo rejected /sub export:\n"
+                + proc.stdout
+                + "\n"
+                + proc.stderr
+            )
+        print("  ✅ real mihomo -t accepts the /sub config")
 
     print(
         "== transform: exclude HK + rename US -> UNITED (on usable nodes) =="

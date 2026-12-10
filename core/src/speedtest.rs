@@ -371,8 +371,12 @@ mod tests {
 
     #[test]
     fn tcp_ping_to_closed_port_errors() {
-        // 端口 1 无监听，连接必失败；校验错误路径不 panic、返回 Err。
-        let res = tcp_ping("127.0.0.1", 1, Duration::from_millis(1000));
+        // 先占一个本地端口再释放，确保这个端口确实没有监听；不要假设
+        // 端口 1 一定关闭（某些机器/容器里可能有服务）。
+        let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let res = tcp_ping("127.0.0.1", port, Duration::from_millis(1000));
         assert!(res.is_err(), "连向关闭端口必须返回 Err");
     }
 
@@ -461,9 +465,14 @@ mod tests {
 
     #[test]
     fn connect_tries_the_next_address_after_failure() {
+        // 同时占住两个端口：一个随后释放作为“必失败”的首地址，另一个
+        // 保持监听作为“必成功”的次地址。这样不依赖 9 端口恰好关闭。
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let reachable = listener.local_addr().unwrap();
-        let addresses = [SocketAddr::from(([127, 0, 0, 1], 9)), reachable];
+        drop(closed);
+        let addresses = [closed_addr, reachable];
         let stream = connect_first_available(&addresses, Duration::from_millis(100));
         assert!(stream.is_ok(), "首地址失败后应尝试次地址");
     }
