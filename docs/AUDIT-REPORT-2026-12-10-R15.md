@@ -99,6 +99,9 @@ tested=40, reachable=38, with_http=38, removed=0
   `status=ok, test_mode=false`。
 - 本轮改了共享 `delay` 的 503/504 重试次数，并记录独立复核方法；
   桌面端已重启，新代码已生效。
+- 提交 `bb7e2ff` 已推送 `master`；CI 运行
+  `https://github.com/schalkiii/SubHub/actions/runs/48578109985`，
+  9 个 job 全部成功。
 
 ## 遗留
 
