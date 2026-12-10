@@ -650,6 +650,89 @@ fn tcp_only_health_check_preserves_engine_verdict() {
     let after = &guard[0].proxies[0];
     assert_eq!(after.available, Some(false));
     assert_eq!(after.consecutive_failures, 1);
+    assert_eq!(
+        after.http_latency_ms, None,
+        "TCP 已失败时旧 HTTP 延迟必须清掉，避免不可用却仍显示 HTTP 数据"
+    );
+}
+
+#[test]
+fn tcp_only_persist_does_not_downgrade_udp_only_nodes() {
+    use subhub_core::speedtest::SpeedTestResult;
+
+    let state = test_state();
+    *state.engine_bin.lock_ok() = Some("dummy-engine".to_string());
+    let mut hy2 = Proxy::new(
+        "hy2".to_string(),
+        ProxyType::Hysteria2,
+        "1.1.1.1".to_string(),
+        443,
+    );
+    hy2.password = Some("pw".to_string());
+    hy2.available = Some(true);
+    hy2.http_latency_ms = Some(80);
+    state.store.lock_ok()[0].proxies.push(hy2.clone());
+
+    let tcp_fail = SpeedTestResult {
+        fingerprint: hy2.fingerprint(),
+        name: hy2.name.clone(),
+        tcp_latency_ms: None,
+        http_latency_ms: None,
+        available: false,
+        download_speed_bps: None,
+        error: Some("tcp refused".to_string()),
+    };
+    super::persist_results_with_mode(
+        &state,
+        std::slice::from_ref(&hy2),
+        std::slice::from_ref(&tcp_fail),
+        &[None],
+        &[None],
+        super::PersistOptions {
+            mode: super::PersistMode::TcpOnly,
+            engine_configured: true,
+            scope: None,
+        },
+    );
+    let guard = state.store.lock_ok();
+    let after = &guard[0].proxies[0];
+    assert_eq!(
+        after.available,
+        Some(true),
+        "UDP-only 节点不能被 TCP 失败降级"
+    );
+    assert_eq!(after.http_latency_ms, Some(80));
+    assert_eq!(after.consecutive_failures, 0);
+}
+
+#[test]
+fn tcp_probe_targets_skip_udp_only_proxies() {
+    let mut hy2 = Proxy::new(
+        "hy2".to_string(),
+        ProxyType::Hysteria2,
+        "1.1.1.1".to_string(),
+        443,
+    );
+    hy2.password = Some("pw".to_string());
+    let mut tuic = Proxy::new(
+        "tuic".to_string(),
+        ProxyType::Tuic,
+        "2.2.2.2".to_string(),
+        443,
+    );
+    tuic.uuid = Some("u".to_string());
+    tuic.password = Some("pw".to_string());
+
+    let ss = Proxy::new("ss".to_string(), ProxyType::Ss, "3.3.3.3".to_string(), 8388);
+    let vless = Proxy::new(
+        "vless".to_string(),
+        ProxyType::Vless,
+        "4.4.4.4".to_string(),
+        443,
+    );
+    let targets = super::tcp_probe_targets(&[hy2, tuic, ss, vless]);
+    assert_eq!(targets.len(), 2, "TCP-only 只能测 TCP 协议");
+    assert!(targets.iter().all(|p| !p.type_.is_udp_only()));
 }
 
 #[test]

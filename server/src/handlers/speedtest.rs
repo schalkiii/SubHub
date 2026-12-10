@@ -642,7 +642,12 @@ pub(crate) async fn proxy_test(Json(req): Json<ProxyTestReq>) -> Json<serde_json
     )
     .await
     {
-        Ok(Ok(r)) => Json(serde_json::json!({ "ok": true, "status": r.status().as_u16() })),
+        Ok(Ok(r)) => {
+            let status = r.status().as_u16();
+            // `ok` 必须只代表 2xx。旧逻辑只要拿到响应就 true，
+            // 4xx（例如出口拦截返回 400）也会被当成代理可用。
+            Json(serde_json::json!({ "ok": (200..300).contains(&status), "status": status }))
+        }
 
         Ok(Err(e)) => {
             Json(serde_json::json!({ "ok": false, "error": e.without_url().to_string() }))

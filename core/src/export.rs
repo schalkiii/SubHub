@@ -165,7 +165,70 @@ pub fn to_clash_meta(proxies: &[Proxy]) -> String {
     }
     let mut root = Mapping::new();
     root.insert(Value::from("proxies"), Value::Sequence(list));
-    serde_yaml::to_string(&Value::Mapping(root)).unwrap_or_default()
+    let yaml = serde_yaml::to_string(&Value::Mapping(root)).unwrap_or_default();
+    // serde_yaml 不会给以 `@` 开头的 plain scalar 加引号，而 mihomo 使用的
+    // yaml.v3 会把 `@` 当成保留指示符，整份配置直接解析失败。一个
+    // `obfs-password: @...` 就能毒死包含它的整批引擎测速。这里把 YAML 保留
+    // 起始字符和容易歧义的 plain scalar 统一加上双引号。
+    quote_reserved_yaml_scalars(&yaml)
+}
+
+/// Quote plain YAML scalars that start with a reserved indicator or contain a
+/// `: ` / ` #` sequence. Keeps numbers / booleans / flow collections untouched.
+fn quote_reserved_yaml_scalars(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len() + 16);
+    for line in yaml.lines() {
+        let mut rendered = line.to_string();
+        if let Some((prefix, value)) = line.split_once(": ") {
+            let value = value.trim_end();
+            if !value.is_empty()
+                && !value.starts_with('"')
+                && !value.starts_with('\'')
+                && !value.starts_with('[')
+                && !value.starts_with('{')
+                && yaml_scalar_needs_quotes(value)
+            {
+                let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+                rendered = format!("{prefix}: \"{escaped}\"");
+            }
+        }
+        out.push_str(&rendered);
+        out.push('\n');
+    }
+    out
+}
+
+fn yaml_scalar_needs_quotes(value: &str) -> bool {
+    let Some(first) = value.chars().next() else {
+        return false;
+    };
+    if matches!(
+        first,
+        '@' | '`'
+            | '&'
+            | '*'
+            | '!'
+            | '|'
+            | '>'
+            | '\''
+            | '"'
+            | '%'
+            | '#'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ','
+            | '?'
+            | ':'
+    ) {
+        return true;
+    }
+    // 负数/小数保持数字形态；以 `-` 开头的非数字字符串才需要引号。
+    if first == '-' && value.parse::<f64>().is_ok() {
+        return false;
+    }
+    value.contains(": ") || value.contains(" #") || value.ends_with(':')
 }
 
 fn to_clash_value(p: &Proxy) -> Value {
@@ -1427,6 +1490,23 @@ mod tests {
             count, 4,
             "wireguard should be skipped (4 of 5 nodes exported)"
         );
+    }
+
+    #[test]
+    fn hysteria2_obfs_password_starting_with_at_is_quoted() {
+        let mut p = mk(ProxyType::Hysteria2, "1.2.3.4", 443);
+        p.password = Some("pw".into());
+        p.obfs = Some("salamander".into());
+        p.obfs_password = Some("@JavidnamanIran".into());
+
+        let yaml = super::to_clash_meta(&[p]);
+        assert!(
+            yaml.contains("obfs-password: '@JavidnamanIran'")
+                || yaml.contains("obfs-password: \"@JavidnamanIran\""),
+            "以 @ 开头的 YAML plain scalar 必须被引号包住，否则 mihomo 会拒绝整份配置:\n{yaml}"
+        );
+        serde_yaml::from_str::<serde_yaml::Value>(&yaml)
+            .expect("quoted obfs-password must be valid YAML");
     }
 
     #[test]

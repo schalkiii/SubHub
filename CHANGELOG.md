@@ -43,7 +43,7 @@
   `build_router`，生产启动与 HTTP 测试共用同一份路由；新增只读路由、
   设置写入、未知 ID 变更、空批量导入测试。
 
-### Performance
+### Performance（P29–P32）
 
 - **只读 API 条件请求**：`/api/proxies` 的 ETag 由 `data_version`、
   进程级 `etag_epoch` 与完整 `ListQuery` 生成，`/api/dashboard` 看
@@ -54,6 +54,12 @@
 
 ### Fixed
 
+- **节点可用性判定改为真实 HTTPS 204**：存活探测目标从
+  `http://www.gstatic.com/generate_204` 改为 HTTPS，并只认 204。旧逻辑
+  接受 2xx/3xx，且 mihomo `/proxies/{name}/delay` 会把 HTTP 400 也当成
+  有延迟；实测「台湾_38」在面板为可用，但同一节点走 HTTPS 时 TLS 握手
+  失败。改正后同一批 74 个绿节点只剩 27 个真实可用，和 sing-box /
+  mihomo 单节点复测基本一致。
 - **导出安全**：节点名里的控制字符替换为空格；凭据 / 传输字段含控制
   字符，或 SS `cipher/method` 不在 mihomo 白名单时跳过整节点。Sparkle
   会把 YAML 的 `\x1F` / `\x7F` 还原成原始控制字节再校验，只靠

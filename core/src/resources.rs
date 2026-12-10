@@ -18,7 +18,7 @@
 /// 「可用·未实测」）。改回 Google 204 后，「实测」(绿) 直接由「Google 204 能否经该节点访问」
 /// 决定，更贴近用户对「节点能用」的真实预期。端点经引擎 SOCKS5/HTTP 出口探测，与 BestSub
 /// `checker/alive.go` 思路一致。
-pub const ALIVE_TARGET: &str = "http://www.gstatic.com/generate_204";
+pub const ALIVE_TARGET: &str = "https://www.gstatic.com/generate_204";
 pub const ALIVE_EXPECT_CODE: u16 = 204;
 
 /// Bandwidth test endpoints. Each entry is tried in order; the first that yields
@@ -295,6 +295,12 @@ fn extract_html_lang_region(html: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alive_target_uses_https_and_expects_204() {
+        assert!(ALIVE_TARGET.starts_with("https://"));
+        assert_eq!(ALIVE_EXPECT_CODE, 204);
+    }
 
     #[test]
     fn extract_country_from_json_keys() {

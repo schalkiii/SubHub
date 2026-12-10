@@ -305,6 +305,13 @@ where
         return None;
     }
 
+    // Hysteria2/TUIC 的 QUIC 隧道初始化比 TCP 节点慢：mixed-port 已经监听
+    // 不代表出站握手可用。实测立即请求会连续拿到 502，约 2 秒后同一节点
+    // 返回 204。给 UDP-only 节点一个短暖机，避免把健康节点误判为不通。
+    if p.type_.is_udp_only() {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+
     // 统一走 HTTP 代理 CONNECT 通道；mihomo 与 sing-box 的 mixed 入站都提供
     // HTTP/SOCKS5，但 reqwest 的 SOCKS5 握手在部分引擎上不稳定。
     let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).ok()?;
@@ -473,7 +480,6 @@ pub async fn probe_all_shared(task: ProbeTask<'_>) -> Vec<EngineProbe> {
             break;
         }
         let end = (start + SHARED_BATCH_SIZE).min(proxies.len());
-        let batch = &proxies[start..end];
 
         // shared 批次同样受全局 OS 进程上限约束，不能绕过 per-node 路径的信号量。
         let global = tokio::select! {
@@ -488,31 +494,158 @@ pub async fn probe_all_shared(task: ProbeTask<'_>) -> Vec<EngineProbe> {
             break;
         }
         // 回调直接透传：EngineProgress 自带 fingerprint，外层无需改写索引。
-        let batch_out = probe_shared_batch(ProbeTask {
-            proxies: batch,
-            bin,
-            timeout_ms,
-            bandwidth_timeout_ms,
-            concurrency,
-            plan,
-            on_http: task.on_http.clone(),
-            on_bw: None,
-            cancel: cancel.clone(),
-        })
-        .await;
-        drop(_global);
-
-        for (j, r) in batch_out.into_iter().enumerate() {
-            out[start + j] = r;
+        // 共享批次最怕「一个坏节点毒死整批」：只要 config 里有一个 mihomo
+        // 不认的字段，进程就起不来，整批都会变成 None，随后被当成「全部节点
+        // 不通」。失败时把批次对半拆开重试，直到定位到坏节点；健康节点仍会
+        // 在较小的批次里拿到真实结果。预算 16 次失败启动，避免引擎本身坏掉
+        // 时把几千个节点逐个拉起。
+        let mut pending: Vec<(usize, usize)> = vec![(start, end)];
+        let mut failed_batches = 0usize;
+        while let Some((s, e)) = pending.pop() {
+            if is_cancelled(&cancel) {
+                break;
+            }
+            let batch = &proxies[s..e];
+            let (batch_out, engine_ok) = probe_shared_batch(ProbeTask {
+                proxies: batch,
+                bin,
+                timeout_ms,
+                bandwidth_timeout_ms,
+                concurrency,
+                plan,
+                on_http: task.on_http.clone(),
+                on_bw: None,
+                cancel: cancel.clone(),
+            })
+            .await;
+            if engine_ok || e - s <= 1 {
+                for (j, r) in batch_out.into_iter().enumerate() {
+                    out[s + j] = r;
+                }
+                if !engine_ok {
+                    failed_batches += 1;
+                }
+            } else {
+                failed_batches += 1;
+                if failed_batches >= 16 {
+                    eprintln!(
+                        "[engine] 共享批次连续 {} 次启动失败，停止拆分；剩余 {} 个节点保留未实测",
+                        failed_batches,
+                        e - s
+                    );
+                    break;
+                }
+                let mid = s + (e - s) / 2;
+                // 先处理前半，后半入栈；顺序不影响结果，只影响进度顺序。
+                pending.push((mid, e));
+                pending.push((s, mid));
+            }
         }
         start = end;
+    }
+
+    // 共享 delay API 对 QUIC/UDP-only 协议不可用（mihomo 固定 503），
+    // 这些节点在 `build_multi_engine_config` 里已被跳过；现在用每节点一个
+    // 单引擎、经 mixed 入站发真实 HTTP 请求补齐结果。
+    let udp = probe_udp_only_http(
+        proxies,
+        bin,
+        timeout_ms,
+        concurrency,
+        task.on_http.clone(),
+        cancel.clone(),
+    )
+    .await;
+    for (i, probe) in udp.into_iter().enumerate() {
+        if probe.http_latency.is_some() {
+            out[i].http_latency = probe.http_latency;
+        }
+    }
+    out
+}
+
+/// Probe UDP-only nodes (Hysteria2/TUIC/WireGuard) through a real HTTP request
+/// on a one-node mihomo/sing-box mixed inbound.
+///
+/// mihomo's `/proxies/{name}/delay` returns 503 for Hysteria2 even when the
+/// same node proxies a real request successfully. Using that API would mark
+/// every UDP-only node dead; `with_engine` + `latency_via` exercises the actual
+/// tunnel, which is the only verdict we can trust.
+async fn probe_udp_only_http(
+    proxies: &[Proxy],
+    bin: &str,
+    timeout_ms: u64,
+    concurrency: usize,
+    on_http: Option<Arc<dyn Fn(EngineProgress) + Send + Sync>>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Vec<EngineProbe> {
+    let mut out: Vec<EngineProbe> = (0..proxies.len()).map(|_| EngineProbe::default()).collect();
+    let sem = Arc::new(tokio::sync::Semaphore::new(
+        concurrency.clamp(1, MAX_ENGINE_PROCESSES),
+    ));
+    let mut tasks = Vec::new();
+    for (i, p) in proxies.iter().enumerate() {
+        if !p.type_.is_udp_only() || !p.is_exportable() {
+            continue;
+        }
+        let permit = tokio::select! {
+            biased;
+            result = sem.clone().acquire_owned() => result,
+            _ = wait_for_cancel(cancel.clone()) => break,
+        };
+        let Ok(permit) = permit else {
+            break;
+        };
+        let global = tokio::select! {
+            biased;
+            result = engine_process_sem().clone().acquire_owned() => result,
+            _ = wait_for_cancel(cancel.clone()) => break,
+        };
+        let Ok(global) = global else {
+            break;
+        };
+        if is_cancelled(&cancel) {
+            break;
+        }
+        let p = p.clone();
+        let bin = bin.to_string();
+        let hooks = ProbeHooks {
+            on_http: on_http.clone(),
+            on_bw: None,
+            cancel: cancel.clone(),
+        };
+        tasks.push(tokio::spawn(async move {
+            let _permit = permit;
+            let _global = global;
+            (
+                i,
+                probe_one(
+                    p,
+                    bin,
+                    timeout_ms,
+                    timeout_ms,
+                    ProbePlan {
+                        http_latency: true,
+                        ..Default::default()
+                    },
+                    hooks,
+                )
+                .await,
+            )
+        }));
+    }
+    for task in tasks {
+        match task.await {
+            Ok((i, probe)) => out[i] = probe,
+            Err(e) => eprintln!("[engine] UDP-only 探测任务异常结束: {e}"),
+        }
     }
     out
 }
 
 /// 单批（≤ `SHARED_BATCH_SIZE` 个节点）用一个 engine 进程测完 HTTP 延迟。
 /// 由 `probe_all_shared` 分批调用；`out` 顺序与传入的 `proxies` 一致。
-async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
+async fn probe_shared_batch(task: ProbeTask<'_>) -> (Vec<EngineProbe>, bool) {
     let ProbeTask {
         proxies,
         bin,
@@ -528,14 +661,14 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     let mut out: Vec<EngineProbe> = (0..proxies.len()).map(|_| EngineProbe::default()).collect();
 
     if !std::path::Path::new(bin).exists() || proxies.is_empty() {
-        return out;
+        return (out, false);
     }
     let kind = match engine_kind(bin) {
         Ok(EngineKind::Mihomo) => EngineKind::Mihomo,
-        Ok(EngineKind::SingBox) => return out,
+        Ok(EngineKind::SingBox) => return (out, false),
         Err(error) => {
             eprintln!("[engine] {error}");
-            return out;
+            return (out, false);
         }
     };
 
@@ -543,7 +676,7 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     // 直接启动失败，整批节点静默回落 TCP（见 `alloc_ports` 的说明）。
     let ports = match alloc_ports(2) {
         Some(p) => p,
-        None => return out,
+        None => return (out, false),
     };
     let port = ports.0[0];
     let ctrl_port = ports.0[1];
@@ -551,7 +684,7 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     let (cfg, names) = build_multi_engine_config(proxies, port, ctrl_port);
     // 整批节点引擎都无法表示（不可导出）时不必启动进程。
     if names.iter().all(|n| n.is_none()) {
-        return out;
+        return (out, false);
     }
 
     let seq = ENGINE_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -566,7 +699,7 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
     {
         let mut file = match std::fs::File::create(&cfg_path) {
             Ok(f) => f,
-            Err(_) => return out,
+            Err(_) => return (out, false),
         };
         let _ = file.write_all(cfg.as_bytes());
     }
@@ -589,7 +722,7 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         Err(e) => {
             eprintln!("[engine] 启动 engine 失败: {e}");
             let _ = std::fs::remove_dir_all(&dir);
-            return out;
+            return (out, false);
         }
     };
     // RAII：无论从哪个分支返回，进程与临时目录都会被清理。
@@ -598,7 +731,7 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         dir: dir.clone(),
     };
     if is_cancelled(&cancel) {
-        return out;
+        return (out, false);
     }
 
     // 引擎起不来 / 端口没开是**基础设施故障**，与「这个节点不通」是两件事。
@@ -617,7 +750,7 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
             "[engine] mixed-port {port} 未就绪 —— 本批 {} 个节点未做引擎实测（引擎故障，非节点不通）",
             proxies.len()
         );
-        return out;
+        return (out, false);
     }
     if !engine_ready(
         &mut guard.child,
@@ -631,7 +764,7 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
             "[engine] external-controller {ctrl_port} 未就绪 —— 本批 {} 个节点未做引擎实测（引擎故障，非节点不通）",
             proxies.len()
         );
-        return out;
+        return (out, false);
     }
     eprintln!(
         "[engine][perf] 批 {} 节点: mihomo 启动+就绪 {:.1}s",
@@ -652,7 +785,7 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         .build()
     {
         Ok(c) => c,
-        Err(_) => return out,
+        Err(_) => return (out, false),
     };
 
     // 注意：曾在此处加过「预热」（先探测批内第一个节点并丢弃结果），实测
@@ -740,7 +873,7 @@ async fn probe_shared_batch(task: ProbeTask<'_>) -> Vec<EngineProbe> {
         ok_cnt,
         proxies.len()
     );
-    out
+    (out, true)
 }
 
 /// 用 Clash External Controller 的 `/proxies/{name}/delay` 测该节点到 `target`
@@ -835,6 +968,15 @@ fn build_multi_engine_config(
 
     for p in proxies {
         if !p.is_exportable() {
+            names.push(None);
+            continue;
+        }
+        // QUIC/UDP-only 协议不能走 mihomo 的 `/proxies/{name}/delay`：
+        // 实测 1.19.29 / 1.19.31 对 Hysteria2 一律返回 503
+        // `An error occurred in the delay test`，而同一节点的 mixed-port
+        // 真实 HTTP 请求是 204。把它们排除出共享批次，改由
+        // `probe_udp_only_http` 每节点单引擎真实请求判定。
+        if p.type_.is_udp_only() {
             names.push(None);
             continue;
         }
@@ -1063,12 +1205,12 @@ async fn latency_via(client: &reqwest::Client) -> Option<u64> {
         {
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                // 204 是 gstatic 的标准响应，但部分节点出口 / CDN / 缓存会返回 200 或 3xx。
-                // 只要拿到 2xx/3xx 响应，就说明代理隧道确实打通并完成了一次真实 HTTP 往返，
-                // 严格只认 204 会把这些「其实可用」的节点整批误判为不通 —— 此前 204 探测
-                // 全军覆没、节点清一色「未实测」正是这个原因。4xx/5xx 才视为不通。
-                // 同时把异常码打到 stderr，便于定位节点出口的真实行为。
-                if (200..400).contains(&code) {
+                // 只认 gstatic 的标准 204。曾经放宽到 2xx/3xx，结果把
+                // 「HTTP 能回 400 / 被出口拦截」的节点也算成可用：面板显示绿，
+                // 用户浏览器走 HTTPS 却打不开。代理是否真的能上网，必须用
+                // HTTPS + 204 这条完整链路证明；200/3xx 不构成证明，4xx/5xx
+                // 更不能。异常码打到 stderr，便于定位节点出口的真实行为。
+                if code == subhub_core::resources::ALIVE_EXPECT_CODE {
                     return Some(start.elapsed().as_millis() as u64);
                 }
                 eprintln!("[engine] 204 探测返回异常状态码: {code}");

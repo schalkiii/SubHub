@@ -641,6 +641,12 @@ fn persist_results_with_mode(
                 // 累加连续失败计数。否则一轮后台健康检查就会把刚导入、尚未
                 // 实测的节点统统一成不可用，并最终触发自动移除。
                 if engine_configured && !*ran_engine {
+                    // TCP-only pass must not judge QUIC/UDP-only protocols.
+                    // Normally run_health_check_core filters them out; keep
+                    // this guard for any future TCP-only caller.
+                    if p.type_.is_udp_only() {
+                        continue;
+                    }
                     p.last_tested_at = Some(now);
                     p.tcp_latency_ms = *tcp_ms;
                     match mode {
@@ -656,6 +662,10 @@ fn persist_results_with_mode(
                             if !*tcp_avail {
                                 p.available = Some(false);
                                 p.latency_ms = None;
+                                // 上一轮 HTTP 成功不代表现在还能用；TCP 已
+                                // 失败时必须清掉旧 HTTP 延迟，否则界面会出现
+                                // 「不可用但仍有 HTTP 延迟」的自相矛盾状态。
+                                p.http_latency_ms = None;
                                 p.download_speed_bps = None;
                                 p.bandwidth_measured = false;
                                 p.consecutive_failures = p.consecutive_failures.saturating_add(1);
@@ -782,6 +792,17 @@ fn persist_or_500(state: &AppState) -> Result<(), (StatusCode, String)> {
 /// background loop stays light instead of spawning one engine process per node.
 /// The `remove_after_fails` threshold still applies, so nodes that fail N
 /// consecutive checks get pruned by this path too.
+/// Filter the nodes a TCP-only health check is allowed to judge.
+/// QUIC/UDP-only proxies are excluded; their verdict must come from a real
+/// engine pass, otherwise every healthy Hysteria2/TUIC node flips to down.
+fn tcp_probe_targets(proxies: &[Proxy]) -> Vec<Proxy> {
+    proxies
+        .iter()
+        .filter(|p| !p.type_.is_udp_only())
+        .cloned()
+        .collect()
+}
+
 async fn run_health_check_core(
     state: &AppState,
     proxies: Arc<Vec<Proxy>>,
@@ -793,12 +814,20 @@ async fn run_health_check_core(
         return 0;
     }
     let engine_configured = engine_bin_of(state).is_some();
+    // Hysteria2 / TUIC / WireGuard carry the proxy over QUIC/UDP. A TCP
+    // connect to the server port says nothing about them; probing them here
+    // would mark every healthy UDP-only node unavailable. Leave their last
+    // engine verdict untouched; the full speedtest is the only valid judge.
+    let tcp_proxies = tcp_probe_targets(&proxies);
+    let skipped_udp = proxies.len().saturating_sub(tcp_proxies.len());
+    if skipped_udp > 0 {
+        eprintln!("[health] skip {skipped_udp} UDP-only node(s): TCP probe cannot judge them");
+    }
     // 调用方交来的是已经克隆好的一份快照，这里只克隆 `Arc`；旧写法在
     // `proxies.to_vec()` 上又深拷贝了一遍全部节点（几千个 Proxy、每个约
     // 15 个可选字符串），而这份拷贝除了送进 `spawn_blocking` 没有别的用途。
-    let proxies_tcp = Arc::clone(&proxies);
     let tcp_results = tokio::task::spawn_blocking(move || {
-        subhub_core::tcp_ping_all(&proxies_tcp, timeout_ms, concurrency, None)
+        subhub_core::tcp_ping_all(&tcp_proxies, timeout_ms, concurrency, None)
     })
     .await
     .unwrap_or_default();

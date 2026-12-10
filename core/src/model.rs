@@ -436,6 +436,16 @@ impl ProxyType {
             ProxyType::Other => "other",
         }
     }
+
+    /// QUIC/UDP-only protocols cannot be judged by a TCP connect.
+    /// Hysteria2 and TUIC carry the proxy over QUIC; a TCP probe to the
+    /// server port usually fails even when the tunnel is perfectly healthy.
+    pub fn is_udp_only(&self) -> bool {
+        matches!(
+            self,
+            ProxyType::Hysteria2 | ProxyType::Tuic | ProxyType::Wireguard
+        )
+    }
 }
 
 impl Proxy {

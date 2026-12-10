@@ -814,8 +814,8 @@ Verge 等按名字匹配地区的客户端就不会把它们归进「其他」�
 
 测速与真实连通性验证不重写协议，调用本地 **mihomo (clash-meta)** 或 **sing-box**
 作为连接引擎 —— 与 BestSub 思路一致。通过 `SUBHUB_ENGINE_BIN`
-开启。存活探测走 gstatic
-`generate_204`（接受 2xx/3xx）、出口地区走 7 个 geo-IP 通道、流媒体解锁（TikTok
+开启。存活探测走 HTTPS 的 gstatic
+`generate_204`（严格只认 204；200/3xx/4xx 都不算可用）、出口地区走 7 个 geo-IP 通道、流媒体解锁（TikTok
 `region` 解析 + Netflix/Disney/YouTube/ChatGPT 启发式）、带宽测速端点保留 OVH /
 Tele2 /
 Hetzner 分片（当前版本默认关闭带宽探测）—— 这些探测目标与判定逻辑均**直接移植 / 借鉴自 BestSub 成熟实现**（见
