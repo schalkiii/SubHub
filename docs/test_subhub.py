@@ -44,6 +44,9 @@ VALID_UUID = "11111111-2222-3333-4444-555555555555"
 #   python docs/test_subhub.py
 # 可选：再设 SUBHUB_TEST_MIHOMO_BIN=<mihomo 路径>，脚本会把 /sub 的 clash
 # 输出交给真实 mihomo -t 校验；需要支持 Gecko 的新版（1.19.31 实测通过）。
+# 可选：设 SUBHUB_TEST_SINGBOX_BIN=<sing-box 路径>，脚本会把 /sub 的
+# sing-box 输出交给真实 `sing-box check` 校验。1.14.3 实测能抓出 mihomo
+# 专有的 `fingerprint: unsafe`（sing-box 不认识，会拒绝整份配置）。
 # 导出相关断言依赖 export_filter：只有「可导出类型 + 未测或可用」的节点会出现在导出里，
 # 因此测试里用于「必须被导出」的节点都指向 BASE 对应的本机端口（可达 → available=True）。
 
@@ -779,6 +782,34 @@ proxies:
                 + proc.stderr
             )
         print("  ✅ real mihomo -t accepts the /sub config")
+
+    singbox = os.environ.get("SUBHUB_TEST_SINGBOX_BIN")
+    if singbox:
+        singbox_text = call("/sub?format=sing-box")
+        # /sub 的 sing-box 响应是 application/json，call() 会自动解析成
+        # dict；写盘前必须重新序列化，否则 write() 收到 dict 直接报错。
+        if not isinstance(singbox_text, str):
+            singbox_text = json.dumps(singbox_text, ensure_ascii=False)
+        with tempfile.TemporaryDirectory(prefix="subhub-singbox-") as td:
+            cfg_path = os.path.join(td, "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write(singbox_text)
+            proc = subprocess.run(
+                [singbox, "check", "-c", cfg_path],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0, (
+                "sing-box rejected /sub export:\n"
+                + proc.stdout
+                + "\n"
+                + proc.stderr
+            )
+        print("  ✅ real sing-box check accepts the /sub config")
 
     print(
         "== transform: exclude HK + rename US -> UNITED (on usable nodes) =="

@@ -108,6 +108,11 @@ Tauri v2 桌面壳。
   的节点直接跳过。Sparkle 会把 YAML 里的 `\x1F` / `\x7F` 转义还原成原始控制
   字节再校验，只靠 `serde_yaml` 转义不够；上游垃圾订阅里的坏 cipher 也会让
   mihomo 以 `unknown method` 拒载整份配置。
+- **导出给 sing-box 的 uTLS 指纹必须过白名单**：mihomo 的 `unsafe` 表示
+  “关闭 uTLS”，sing-box 没有这个值，1.14.3 会报
+  `unknown uTLS fingerprint: unsafe` 并拒绝整份配置。非 REALITY 遇到
+  `unsafe` / 未知值要省略 `tls.utls`；REALITY 必须带 uTLS，回退 `chrome`。
+  E2E 必须用真实 `sing-box check` 校验 `/sub`，不能只断言 JSON 字符串。
 - **Hysteria2 端口跳跃字段与单端口互斥**：`ports`（mihomo）/ `server_ports`
   （sing-box）存在时，导出的同一条目不得再带 `port` / `server_port`，否则
   mihomo 会拒载或只认其中一个；`hop_interval` 统一存秒，最小 5 秒。Surge 用

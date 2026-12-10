@@ -718,6 +718,32 @@ fn singbox_tls(p: &Proxy) -> Option<serde_json::Value> {
     singbox_tls_impl(p, p.tls.unwrap_or(false))
 }
 
+/// sing-box 的 uTLS 只接受固定名单；mihomo 的 `unsafe` 表示“关闭 uTLS”，
+/// 直接透传会让 sing-box 在加载配置时报 `unknown uTLS fingerprint`，整份
+/// 导出不可用。未知值同样不猜，非 REALITY 直接省略 uTLS；REALITY 必须带
+/// uTLS，回退到 chrome。
+fn singbox_utls_fingerprint(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chrome" => Some("chrome"),
+        "firefox" => Some("firefox"),
+        "edge" => Some("edge"),
+        "safari" => Some("safari"),
+        "360" => Some("360"),
+        "qq" => Some("qq"),
+        "ios" => Some("ios"),
+        "android" => Some("android"),
+        "random" => Some("random"),
+        "randomized" => Some("randomized"),
+        // sing-box 1.10 起把旧 chrome 指纹退到 chrome，显式收口避免版本差异。
+        "chrome_psk"
+        | "chrome_psk_shuffle"
+        | "chrome_padding_psk_shuffle"
+        | "chrome_pq"
+        | "chrome_pq_psk" => Some("chrome"),
+        _ => None,
+    }
+}
+
 /// Hysteria2 / TUIC 固定使用 QUIC-over-TLS，即使节点没有显式 `tls` 标记也
 /// 必须输出 TLS 块，否则 sing-box 配置校验失败、整份订阅不可用。
 fn singbox_tls_forced(p: &Proxy) -> serde_json::Value {
@@ -746,14 +772,21 @@ fn singbox_tls_impl(p: &Proxy, enabled: bool) -> Option<serde_json::Value> {
             reality["short_id"] = json!(sid);
         }
         t["reality"] = reality;
-        // REALITY 依赖 uTLS，缺省用 chrome（与 mihomo 侧保持一致）。
+        // REALITY 依赖 uTLS，缺省用 chrome（与 mihomo 侧保持一致）；`unsafe`
+        // 或未知指纹不能透传，否则 sing-box 直接拒绝整份配置。
+        let fingerprint = p
+            .fingerprint
+            .as_deref()
+            .and_then(singbox_utls_fingerprint)
+            .unwrap_or("chrome");
         t["utls"] = json!({
             "enabled": true,
-            "fingerprint": p.fingerprint.clone().unwrap_or_else(|| "chrome".to_string()),
+            "fingerprint": fingerprint,
         });
-    } else if let Some(f) = &p.fingerprint {
+    } else if let Some(f) = p.fingerprint.as_deref().and_then(singbox_utls_fingerprint) {
         // sing-box 期望的是 `utls: { enabled, fingerprint }` 对象，
-        // 不是平铺的 `utls_fingerprint` 字段。
+        // 不是平铺的 `utls_fingerprint` 字段。`unsafe` 是 mihomo 的
+        // “关闭 uTLS”语义，sing-box 没有这个值，直接省略。
         t["utls"] = json!({ "enabled": true, "fingerprint": f });
     }
     Some(t)
@@ -1558,6 +1591,45 @@ mod tests {
         assert_eq!(arr[1]["username"], "alice");
         assert_eq!(arr[1]["password"], "pw");
         assert_eq!(arr[1]["tls"]["enabled"], true);
+    }
+
+    #[test]
+    fn singbox_unsupported_fingerprint_does_not_poison_config() {
+        let mut plain = mk(ProxyType::Vless, "plain.example.com", 443);
+        plain.uuid = Some("u".into());
+        plain.tls = Some(true);
+        plain.fingerprint = Some("unsafe".into());
+
+        let out = super::to_singbox_json(std::slice::from_ref(&plain));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            v["outbounds"][0]["tls"].get("utls").is_none(),
+            "非 REALITY 的 unsafe 必须省略 uTLS，而不是写出非法指纹"
+        );
+
+        let mut reality = mk(ProxyType::Vless, "reality.example.com", 443);
+        reality.uuid = Some("u".into());
+        reality.tls = Some(true);
+        reality.reality = true;
+        reality.reality_public_key = Some("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into());
+        reality.fingerprint = Some("unsafe".into());
+        let out = super::to_singbox_json(std::slice::from_ref(&reality));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["outbounds"][0]["tls"]["utls"]["fingerprint"], "chrome",
+            "REALITY 必须带 uTLS，unsafe 回退 chrome"
+        );
+
+        let mut firefox = mk(ProxyType::Vless, "ff.example.com", 443);
+        firefox.uuid = Some("u".into());
+        firefox.tls = Some(true);
+        firefox.fingerprint = Some("FireFox".into());
+        let out = super::to_singbox_json(std::slice::from_ref(&firefox));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["outbounds"][0]["tls"]["utls"]["fingerprint"], "firefox",
+            "合法指纹应保留并归一成小写"
+        );
     }
 
     #[test]

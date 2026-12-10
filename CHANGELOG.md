@@ -66,6 +66,11 @@
 - **数据一致性**：持久化锁覆盖快照与写入；SQLite 写失败回滚整笔事务并
   向上返回 500；节点列表变化后先 `health.recompute()` 再落库；旧库
   摘要按需重写；WAL / SHM 与数据库一起清理。
+- **sing-box uTLS 指纹兼容**：mihomo 的 `unsafe` 指纹（表示关闭 uTLS）
+  之前会原样写进 sing-box JSON，1.14.3 用
+  `unknown uTLS fingerprint: unsafe` 拒载整份配置。现在非 REALITY
+  遇到 `unsafe` / 未知值省略 `tls.utls`；REALITY 必须带 uTLS，回退
+  `chrome`；合法指纹统一转小写并只输出 sing-box 支持的名单。
 - **测速与引擎**：手动、刷新、定时健康检查共用测速锁并串行；回写按
   `PersistOptions.scope` 限定本轮订阅；`timeout_ms` 钳到 1–60 秒、
   `concurrency` 不超过 64；引擎进程有全局上限、端口租约和取消传播；
@@ -96,12 +101,17 @@
   回归测试。
 - E2E 三重隔离：`SUBHUB_TEST_ALLOW=1`、本机 `SUBHUB_TEST_BASE`、服务端
   `SUBHUB_TEST_MODE=1` 空库。
+- E2E 可选 `SUBHUB_TEST_SINGBOX_BIN`：把 `/sub?format=sing-box` 写盘后交给
+  真实 `sing-box check`，并保留 `SUBHUB_TEST_MIHOMO_BIN` 的 `mihomo -t`
+  校验，双客户端矩阵覆盖导出键名和类型。
 
 ### Verification
 
 - 当前 HEAD：`cargo test -p subhub-core -p subhub-server` 为 core
-  `181 passed / 1 ignored`、server `81 passed / 1 ignored`，0 失败；
+  `182 passed / 1 ignored`、server `81 passed / 1 ignored`，0 失败；
   `cargo test --workspace` 也全部通过（含 Tauri 壳，首次编译较慢）。
+- 真实 sing-box 1.14.3：取消测试 `1 passed`，引擎进程被终止；真实库
+  933 个节点导出 `sing-box check` 退出码 0，`unsafe` 指纹 0 个。
 - 覆盖率：core 93.09%（6547/7033），server 55.79%（3000/5377），
   core + server 合计 76.93%（9547/12410）；两道下限分别为 90% 和 70%，
   CI 运行 `48475065997` 全部 9 个 job 通过。
