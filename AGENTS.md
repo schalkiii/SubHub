@@ -53,6 +53,25 @@ Tauri v2 桌面壳。
   `into_make_service_with_connect_info` 提供来源 IP。
 - **写库失败不能报成功**：用户写接口传播 500，SSE 不发 `Done`，后台只记录错误；
   多字段设置先在 SQLite 事务中全部提交，再更新内存。
+- **只读缓存一律按 `data_version` 失效**：`sub_cache`、`dashboard_cache`、
+  `list_cache`、`node_index` 都靠这个版本号判断能否复用。任何写操作必须走
+  `persist_all()` 把版本号加一；不要只改内存不落库，否则列表/仪表盘/`/sub`
+  会一直返回旧快照。设置变更不改 `data_version`，所以 `/sub` 的 ETag 还要把
+  全局 `top_n` 和查询参数算进去，避免改 Top-N 后客户端仍收到旧 304。
+- **缓存正文用 `Bytes`**：`/sub` 文本约 200KB、节点列表约 64KB，命中时
+  `Bytes::clone` 只增加引用计数；不要改回 `String` / `Vec<u8>` 整块复制。
+- **SQLite 短连接关闭时不要强制 checkpoint**：`Db::open` 和 `Db::connect`
+  都设置了 `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`。设置写入每次开一个短连接，
+  关连接强制 checkpoint 会把 400 字节更新放大成几十毫秒的磁盘同步；自动
+  checkpoint 仍然按页数生效，WAL 不会无限增长。不要为了“更安全”改回
+  每次关闭都 checkpoint。
+- **启动清理必须留在后台**：`run_server` 先监听，再由后台线程清理残留
+  `subhub-engine` 进程和临时目录。清理只能杀“父进程不是当前进程”的引擎，
+  临时目录只删 30 分钟前的，否则会误杀刚启动的测速引擎。
+- **`engine_bin` 要能原样回写**：Windows 的 `canonicalize` 会返回
+  `\\?\C:\...`，校验时先去掉 `\\?\` 再拒绝 `\\?\UNC\`，持久化时也存去掉
+  前缀的普通路径；否则 GET 出来的设置再 POST 回去会被当成 UNC 路径拒绝。
+
 - **测速 / 检测入口参数必须钳制**：所有入口的 `timeout_ms` 走
   `api::clamp_speedtest_timeout`（1s≤值≤60s）、`concurrency` 走
   `api::clamp_speedtest_concurrency`（≤64），不要直接信任查询串。解锁 /
