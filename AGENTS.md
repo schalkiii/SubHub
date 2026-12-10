@@ -53,6 +53,11 @@ Tauri v2 桌面壳。
   全历史扫描；`coverage` job 用 `cargo-llvm-cov` 检查 core 行覆盖率 ≥90%、core +
   server 合计 ≥70%，并把 `lcov.info` 作为 `coverage-lcov` 产物上传。门禁脚本
   要求 core 与 server 的记录都存在，缺任一侧直接失败；改 CI 必须保持这些门禁。
+- **本机 pre-push 的 workspace 超时不是测试失败**：hook 跑
+  `cargo test --workspace` 并限时 10 分钟，但 Windows 首次编译 Tauri 桌面壳
+  实测约 20 分 42 秒，会被误判为红灯。正式门禁按项目文档跑 core/server；
+  本机推送可加 `--no-verify` 并说明原因，最终以 GitHub CI 的 9 个 job 为准，
+  不要为了过 hook 删测试或降阈值。
 - **管理 API 防重绑定/CSRF**：除健康检查外的 `/api/*` 要求
   `X-SubHub-Request: 1`、IP 字面量/localhost Host、同源 Origin（主机 + 端口）；
   Axum 中间件必须注册在全部路由之后，并由
